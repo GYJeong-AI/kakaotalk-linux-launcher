@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=리눅스 카카오톡 런처
+Name[ko]=리눅스 카카오톡 런처
+Comment=공식 Windows 앱을 별도 환경에서 실행하는 비공식 도구
+Exec=/usr/bin/kakaotalk-linux-launcher desktop %u
+TryExec=/usr/bin/kakaotalk-linux-launcher
+Icon=/usr/share/icons/hicolor/scalable/apps/kakaotalk-linux-launcher.svg
+Terminal=false
+StartupNotify=false
+StartupWMClass=kakaotalkui.exe
+Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/kakaotalk;x-scheme-handler/kakaoopen;
+Actions=Browser;
+
+[Desktop Action Browser]
+Name=웹 브라우저 설정
+Exec=/usr/bin/kakaotalk-linux-launcher browser

@@ -1,0 +1,452 @@
+From: KTN local build
+Date: Thu, 17 Dec 2026 23:17:00 +0000
+Subject: [PATCH] win32u, winex11: bound Qt drag dispatch and preserve WM sizing
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-17.
+Opt-in for the exact UI image and Qt 6.10.3 on interactive mouse resize.
+Keep input ahead of Qt's posted event timer. Avoid duplicate button-up
+events with WM initiated moves. Respect Win32 limits when delegating a
+frameless resize to the tested compositor.
+
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1133,6 +1133,7 @@
+ 	wine/irot.idl \
+ 	wine/irpcss.idl \
+ 	wine/itss.idl \
++	wine/ktn_qt.h \
+ 	wine/list.h \
+ 	wine/lsass.idl \
+ 	wine/mfinternal.idl \
+--- /dev/null
++++ b/include/wine/ktn_qt.h
+@@ -0,0 +1,87 @@
++/*
++ * KTN Win32/Qt modal move and resize support, 2026-12-17.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef __WINE_KTN_QT_H
++#define __WINE_KTN_QT_H
++
++static inline BOOL ktn_qt_option( const char *var )
++{
++    const char *enabled = getenv( var );
++    return enabled && !strcmp( enabled, "1" );
++}
++
++/* Restrict the change to the opt-in Qt build, the exact image in the
++ * signed installation, and a mouse gesture on its own top-level window.
++ * Unsupported or newer Qt versions follow the normal Wine path. */
++static inline BOOL ktn_qt_resize_enabled( HWND hwnd )
++{
++    static const char *const classes[] = { "Qt6103QWindow", "Qt6103QWindowIcon",
++                                             "Qt6103QWindowOwnDC", "Qt6103QWindowOwnDCIcon" };
++    const char *target = getenv( "KTN_QT_IMAGE" );
++    const UNICODE_STRING *image;
++    WCHAR path[1024], buf[64];
++    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++    ULONG bytes;
++    int len, pos;
++    unsigned int i;
++
++    if (!target || !*target || !ktn_qt_option( "KTN_QT_RESIZE" ) ||
++        NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId() ||
++        NtUserGetWindowRelative( hwnd, GW_OWNER ) || !(NtUserGetKeyState( VK_LBUTTON ) & 0x8000))
++        return FALSE;
++
++    image = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
++    if (RtlUTF8ToUnicodeN( path, sizeof(path), &bytes, target, strlen(target) ) ||
++        !bytes || bytes != image->Length || memcmp( image->Buffer, path, bytes )) return FALSE;
++
++    len = NtUserGetClassName( hwnd, FALSE, &name );
++    if (len <= 0 || len >= ARRAY_SIZE(buf)) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(classes); i++)
++    {
++        if (len != strlen( classes[i] )) continue;
++        for (pos = 0; pos < len && buf[pos] == classes[i][pos]; pos++);
++        if (pos == len) return TRUE;
++    }
++    return FALSE;
++}
++
++/* Qt 6.10.3 queues its wakeups on a thread-local, message-only window.
++ * Only recognize the class actually observed with that build. */
++static inline BOOL ktn_qt_dispatcher( HWND hwnd )
++{
++    static const char prefix[] = "QEventDispatcherWin32_Internal_Widget";
++    WCHAR buf[80] = {0};
++    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++    int pos, len;
++
++    if (!hwnd || NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId()) return FALSE;
++    len = NtUserGetClassName( hwnd, FALSE, &name );
++    if (len < sizeof(prefix) || len >= ARRAY_SIZE(buf)) return FALSE;
++    for (pos = 0; pos < sizeof(prefix) - 1; pos++) if (buf[pos] != prefix[pos]) return FALSE;
++    for (; pos < len; pos++) if (buf[pos] < '0' || buf[pos] > '9') return FALSE;
++    return TRUE;
++}
++
++/* The normal modal loop can indefinitely prefer paints and Qt wakeups
++ * to the posted-events timer they arm. Only give this particular expired
++ * timer a turn. Never manufacture events, call TimerProc or run a second
++ * dispatch loop. Keep the ordinary hooks, message filter and dispatch. */
++static inline BOOL ktn_qt_deferred_event( HWND dispatcher, DWORD *last, MSG *msg,
++                                          BOOL (*ready)(void) )
++{
++    const UINT flags = PM_NOYIELD | (QS_TIMER << 16);
++    DWORD now = NtGetTickCount();
++    MSG queued;
++
++    if (now - *last < 8 || !ready()) return FALSE;
++    *last = now;
++    if (!ktn_qt_dispatcher( dispatcher ) ||
++        !NtUserPeekMessage( &queued, dispatcher, WM_TIMER, WM_TIMER, flags ) ||
++        queued.hwnd != dispatcher || queued.message != WM_TIMER || queued.lParam ||
++        (queued.wParam != ~(WPARAM)1 && queued.wParam != ~1u) || !ready())
++        return FALSE;
++    return NtUserPeekMessage( msg, dispatcher, WM_TIMER, WM_TIMER, PM_REMOVE | flags );
++}
++
++#endif
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -27,6 +27,7 @@
+ #include "ntgdi_private.h"
+ #include "ntuser_private.h"
+ #include "wine/server.h"
++#include "wine/ktn_qt.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(win);
+ 
+@@ -674,22 +675,17 @@
+     return hit == HTBOTTOM || hit == HTBOTTOMLEFT || hit == HTBOTTOMRIGHT;
+ }
+ 
+-/* Qt's frameless windows fall back to this internal resize loop.
+- * Only relax presentation while the user changes the size. Keep the
+- * interval last requested by the application, even if it changes mid-grab. */
+-static BOOL ktn_qt_resize_enabled( HWND hwnd )
+-{
+-    static const WCHAR window[] = {'Q','W','i','n','d','o','w'};
+-    const char *enabled = getenv( "KTN_QT_RESIZE" );
+-    WCHAR buf[64] = {0};
+-    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
+-    int pos = 3, len;
+-
+-    if (!enabled || strcmp( enabled, "1" )) return FALSE;
+-    len = NtUserGetClassName( hwnd, FALSE, &name );
+-    if (len < 11 || buf[0] != 'Q' || buf[1] != 't' || buf[2] != '6') return FALSE;
+-    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') pos++;
+-    return len - pos >= ARRAY_SIZE(window) && !memcmp( buf + pos, window, sizeof(window) );
++/* Unlike GetQueueStatus, this read doesn't clear the changed bits. Don't
++ * jump ahead of a pending key, mouse button, or synchronous message. */
++static BOOL ktn_qt_timer_ready(void)
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const queue_shm_t *queue;
++    UINT bits = 0, status;
++
++    while ((status = get_shared_queue( &lock, &queue )) == STATUS_PENDING)
++        bits = queue->wake_bits;
++    return !status && (bits & QS_TIMER) && !(bits & (QS_KEY | QS_MOUSEBUTTON | QS_SENDMESSAGE));
+ }
+ 
+ /***********************************************************************
+@@ -710,6 +706,9 @@
+     UINT dpi;
+     HWND parent;
+     HDC hdc;
++    HWND dispatcher = 0;
++    DWORD last_qt_timer = 0;
++    BOOL prefer_qt_timer = FALSE;
+     MSG msg;
+ 
+     if (is_zoomed( hwnd ) || !is_window_visible( hwnd )) return;
+@@ -803,6 +802,8 @@
+ 
+     if (syscommand == SC_SIZE && !parent && drag_full_windows && ktn_qt_resize_enabled( hwnd ))
+         restore_interval = !(win_set_flags( hwnd, WIN_KTN_QT_RESIZE, 0 ) & WIN_KTN_QT_RESIZE);
++    if (restore_interval)
++        prefer_qt_timer = ktn_qt_option( "KTN_QT_DISPATCH" );
+     send_message( hwnd, WM_ENTERSIZEMOVE, 0, 0 );
+     set_capture_window( hwnd, GUI_INMOVESIZE, NULL );
+ 
+@@ -810,7 +811,10 @@
+     {
+         int dx = 0, dy = 0;
+ 
+-        if (!NtUserGetMessage( &msg, 0, 0, 0 )) break;
++        if (!(dispatcher && ktn_qt_deferred_event( dispatcher, &last_qt_timer, &msg, ktn_qt_timer_ready )) &&
++            !NtUserGetMessage( &msg, 0, 0, 0 )) break;
++        if (prefer_qt_timer && !dispatcher && msg.message == WM_USER + 1 && ktn_qt_dispatcher( msg.hwnd ))
++            dispatcher = msg.hwnd;
+         if (NtUserCallMsgFilter( &msg, MSGF_SIZE )) continue;
+ 
+         /* Exit on button-up, Return, or Esc */
+@@ -1007,8 +1011,15 @@
+     pos.x = rect.left;
+     pos.y = rect.top;
+ 
+-    if (!user_driver->pSysCommand( hwnd, wparam, lparam, &pos ))
+-        return 0;
++    if ((wparam & 0xfff0) == SC_SIZE && ktn_qt_resize_enabled( hwnd ) &&
++        ktn_qt_option( "KTN_QT_WM_RESIZE" ))
++    {
++        BOOL restore = !(win_set_flags( hwnd, WIN_KTN_QT_RESIZE, 0 ) & WIN_KTN_QT_RESIZE);
++        LRESULT ret = user_driver->pSysCommand( hwnd, wparam, lparam, &pos );
++        if (restore) win_set_flags( hwnd, 0, WIN_KTN_QT_RESIZE );
++        if (!ret) return 0;
++    }
++    else if (!user_driver->pSysCommand( hwnd, wparam, lparam, &pos )) return 0;
+ 
+     switch (wparam & 0xfff0)
+     {
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -696,6 +696,8 @@
+     UINT        parent_invalid : 1; /* is the parent host window possibly invalid */
+     UINT        reparenting : 1; /* window is being reparented, likely from a decoration change */
+     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
++    UINT        ktn_wm_resize : 1;
++    POINT       ktn_minimum, ktn_maximum;
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+     Pixmap         icon_mask;
+@@ -772,7 +774,7 @@
+ extern void X11DRV_ActivateWindow( HWND hwnd, HWND previous );
+ extern void reapply_cursor_clipping(void);
+ extern void ungrab_clipping_window(void);
+-extern void move_resize_window( HWND hwnd, int dir, POINT pos );
++extern void move_resize_window( HWND hwnd, int dir, POINT pos, BOOL qt, BOOL qt_size );
+ extern void x11drv_init_keyboard( Display *display );
+ extern void x11drv_init_mouse( Display *display );
+ extern BOOL X11DRV_ProcessEvents( DWORD mask );
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -52,6 +52,7 @@
+ 
+ #include "wine/debug.h"
+ #include "wine/server.h"
++#include "wine/ktn_qt.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
+ WINE_DECLARE_DEBUG_CHANNEL(systray);
+@@ -475,7 +476,7 @@
+  */
+ static inline BOOL is_window_resizable( struct x11drv_win_data *data, DWORD style )
+ {
+-    if (data->is_resizable) return TRUE;
++    if (data->is_resizable || data->ktn_wm_resize) return TRUE;
+     /* Metacity needs the window to be resizable to make it fullscreen */
+     return data->is_fullscreen;
+ }
+@@ -929,7 +930,15 @@
+         }
+         else size_hints->win_gravity = NorthWestGravity;
+ 
+-        if (!is_window_resizable( data, style ))
++        if (data->ktn_wm_resize)
++        {
++            size_hints->min_width = data->ktn_minimum.x;
++            size_hints->min_height = data->ktn_minimum.y;
++            size_hints->max_width = data->ktn_maximum.x;
++            size_hints->max_height = data->ktn_maximum.y;
++            size_hints->flags |= PMinSize | PMaxSize;
++        }
++        else if (!is_window_resizable( data, style ))
+         {
+             size_hints->max_width = data->rects.visible.right - data->rects.visible.left;
+             size_hints->max_height = data->rects.visible.bottom - data->rects.visible.top;
+@@ -3637,6 +3646,23 @@
+ }
+ 
+ 
++/* Expose Qt's actual MINMAXINFO to the WM only for the current drag.
++ * Restore the usual fixed hints on every return, including cancellation. */
++static void ktn_qt_update_hints( struct x11drv_win_data *data, const MINMAXINFO *info )
++{
++    DWORD style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
++
++    data->ktn_wm_resize = !!info;
++    if (info)
++    {
++        data->ktn_minimum = info->ptMinTrackSize;
++        data->ktn_maximum = info->ptMaxTrackSize;
++    }
++    set_size_hints( data, style );
++    set_mwm_hints( data, style, NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE ) );
++    XFlush( data->display );
++}
++
+ /***********************************************************************
+  *           SysCommand   (X11DRV.@)
+  *
+@@ -3644,6 +3670,7 @@
+  */
+ LRESULT X11DRV_SysCommand( HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos )
+ {
++    BOOL scoped = FALSE, qt = FALSE;
+     WPARAM hittest = wparam & 0x0f;
+     int dir;
+     struct x11drv_win_data *data;
+@@ -3658,12 +3685,23 @@
+     switch (wparam & 0xfff0)
+     {
+     case SC_MOVE:
++        if (hittest == HTCAPTION && !data->embedded && !data->is_fullscreen && !data->is_offscreen)
++            qt = ktn_qt_resize_enabled( hwnd );
+         if (!hittest) dir = _NET_WM_MOVERESIZE_MOVE_KEYBOARD;
+         else dir = _NET_WM_MOVERESIZE_MOVE;
+         break;
+     case SC_SIZE:
+-        /* windows without WS_THICKFRAME are not resizable through the window manager */
+-        if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_THICKFRAME)) goto failed;
++        /* Qt uses SC_SIZE for frameless resize. Xwayland reports mouse
++         * coordinates relative to a moving surface. Let the WM track the
++         * actual pointer instead, for the tested desktop only. */
++        if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_THICKFRAME))
++        {
++            if (hittest < WMSZ_LEFT || hittest > WMSZ_BOTTOMRIGHT ||
++                !ktn_qt_option( "KTN_QT_WM_RESIZE" ) || !ktn_qt_resize_enabled( hwnd ) ||
++                data->ktn_wm_resize || data->embedded || data->is_fullscreen || data->is_offscreen)
++                goto failed;
++            scoped = TRUE;
++        }
+ 
+         switch (hittest)
+         {
+@@ -3702,8 +3740,29 @@
+         goto failed;
+     }
+ 
++    if (scoped)
++    {
++        MINMAXINFO info = { .ptMinTrackSize = {1,1}, .ptMaxTrackSize = {32767,32767} };
++        Window win = data->whole_window;
++        release_win_data( data );
++        send_message( hwnd, WM_GETMINMAXINFO, 0, (LPARAM)&info );
++        if (!(data = get_win_data( hwnd ))) return -1;
++        if (data->whole_window != win || !data->managed || data->ktn_wm_resize ||
++            data->embedded || data->is_fullscreen || data->is_offscreen ||
++            data->desired_state.wm_state == WithdrawnState || !ktn_qt_resize_enabled( hwnd ) ||
++            (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MAXIMIZE) ||
++            info.ptMinTrackSize.x < 1 || info.ptMinTrackSize.y < 1 ||
++            info.ptMaxTrackSize.x <= info.ptMinTrackSize.x ||
++            info.ptMaxTrackSize.y <= info.ptMinTrackSize.y) goto failed;
++        ktn_qt_update_hints( data, &info );
++    }
+     release_win_data( data );
+-    move_resize_window( hwnd, dir, *pos );
++    move_resize_window( hwnd, dir, *pos, qt || scoped, scoped );
++    if (scoped && (data = get_win_data( hwnd )))
++    {
++        if (data->ktn_wm_resize) ktn_qt_update_hints( data, NULL );
++        release_win_data( data );
++    }
+     return 0;
+ 
+ failed:
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -62,6 +62,7 @@
+ #include "x11drv.h"
+ #include "winreg.h"
+ #include "wine/server.h"
++#include "wine/ktn_qt.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(cursor);
+@@ -1490,10 +1491,78 @@
+     return TRUE;
+ }
+ 
++static BOOL ktn_qt_no_pending_input(void)
++{
++    MSG msg;
++
++    return !NtUserPeekMessage( &msg, 0, WM_KEYFIRST, WM_KEYLAST, PM_NOYIELD | PM_QS_INPUT ) &&
++           !NtUserPeekMessage( &msg, 0, WM_LBUTTONDOWN, WM_XBUTTONDBLCLK, PM_NOYIELD | PM_QS_INPUT );
++}
++
++/* Qt checks for a pending release at WM_EXITSIZEMOVE and finalizes the
++ * drag itself. Delivering the initiating button-up during the loop as
++ * well produces a second release. Mirror the win32u SC_SIZE loop.
++ * Continue to translate and dispatch unrelated messages normally. */
++static void ktn_qt_wait_release( Display *display, HWND hwnd, BOOL resize )
++{
++    BOOL prefer_timer = resize && ktn_qt_option( "KTN_QT_DISPATCH" );
++    HWND dispatcher = 0;
++    DWORD last_qt = 0;
++    Window root, child;
++    unsigned int xstate;
++    int retries = 0;
++
++    for (;;)
++    {
++        int x, y, root_x, root_y, n;
++        MSG msg;
++
++        if (!XQueryPointer( display, root_window, &root, &child, &root_x, &root_y, &x, &y, &xstate )) return;
++        for (n = 0; n < 64; n++)
++        {
++            if (!(dispatcher && ktn_qt_deferred_event( dispatcher, &last_qt, &msg, ktn_qt_no_pending_input )) &&
++                !NtUserPeekMessage( &msg, 0, 0, 0, PM_REMOVE )) break;
++            if (prefer_timer && !dispatcher && msg.message == WM_USER + 1 && ktn_qt_dispatcher( msg.hwnd ))
++                dispatcher = msg.hwnd;
++            if (msg.message == WM_QUIT)
++            {
++                NtUserPostQuitMessage( msg.wParam );
++                return;
++            }
++            if (NtUserCallMsgFilter( &msg, MSGF_SIZE )) continue;
++            if (msg.hwnd == hwnd && msg.message == WM_LBUTTONUP) return;
++            NtUserTranslateMessage( &msg, 0 );
++            NtUserDispatchMessage( &msg );
++        }
++        if (!(NtUserGetKeyState( VK_LBUTTON ) & 0x8000) || !NtUserIsWindow( hwnd )) return;
++        if (!(xstate & Button1Mask))
++        {
++            /* Give an in-flight real X release two short turns first.
++             * Only use the normal Wine fallback if still held. */
++            X11DRV_ProcessEvents( QS_MOUSEBUTTON );
++            if (retries++ < 2)
++            {
++                NtUserMsgWaitForMultipleObjectsEx( 0, NULL, 8, QS_MOUSEBUTTON | QS_SENDMESSAGE, MWMO_INPUTAVAILABLE );
++                continue;
++            }
++            if (!(NtUserGetAsyncKeyState( VK_LBUTTON ) & 0x8000)) return;
++            send_mouse_input( hwnd, root_to_virtual_screen( x, y ), MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP,
++                              0, NtGetTickCount(), NULL );
++            if (NtUserPeekMessage( &msg, hwnd, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE ))
++            {
++                if (msg.message == WM_QUIT) NtUserPostQuitMessage( msg.wParam );
++                else NtUserCallMsgFilter( &msg, MSGF_SIZE );
++            }
++            return;
++        }
++        if (n < 64) NtUserMsgWaitForMultipleObjectsEx( 0, NULL, 100, QS_ALLINPUT, 0 );
++    }
++}
++
+ /***********************************************************************
+  *           move_resize_window
+  */
+-void move_resize_window( HWND hwnd, int dir, POINT pos )
++void move_resize_window( HWND hwnd, int dir, POINT pos, BOOL qt, BOOL qt_size )
+ {
+     Display *display = thread_display();
+     int button = 0;
+@@ -1533,6 +1602,13 @@
+ 
+     if (!button--) return;
+     send_message( hwnd, WM_ENTERSIZEMOVE, 0, 0 );
++
++    if (qt && !button)
++    {
++        ktn_qt_wait_release( display, hwnd, qt_size );
++        send_message( hwnd, WM_EXITSIZEMOVE, 0, 0 );
++        return;
++    }
+ 
+     for (;;)
+     {

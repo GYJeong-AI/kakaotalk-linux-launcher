@@ -1,0 +1,284 @@
+Modified Wine 12.0-rc2, 2026-12-20. LGPL-2.1-or-later.
+
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -452,7 +452,17 @@
+     Colormap colormap;
+     RECT rect;
+ 
++    int alternate = 0;
++    struct x11drv_win_data *data;
++
+     if (format && !visual_from_pixel_format( format, &visual )) return NULL;
++    if (format && (data = get_win_data( hwnd )))
++    {
++        BOOL alpha = data->ktn_translucent;
++        release_win_data( data );
++        if (alpha && !needs_offscreen_rendering( hwnd, raw ))
++            alternate = ktn_alpha_format( format, &visual );
++    }
+ 
+     if (visual.visualid == default_visual.visualid) colormap = default_colormap;
+     else colormap = XCreateColormap( gdi_display, get_dummy_parent(), visual.visual, visual_class_alloc( visual.class ) );
+@@ -460,6 +470,7 @@
+ 
+     if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
+     surface->colormap = colormap;
++    surface->ktn_alpha_format = alternate;
+     rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
+ 
+@@ -502,6 +513,14 @@
+                 if (in_count >= sizeof(struct x11drv_escape_set_drawable))
+                 {
+                     const struct x11drv_escape_set_drawable *data = in_data;
++                    /* XGetImage may fall back to XCopyArea when the GL window
++                     * is not viewable yet. Its pixmap must use the drawable's
++                     * depth. Restore a cached DC when it leaves the popup. */
++                    if (data->ktn_translucent || physDev->ktn_argb_dc)
++                    {
++                        physDev->ktn_argb_dc = data->ktn_translucent;
++                        physDev->depth = data->ktn_translucent ? data->visual.depth : default_visual.depth;
++                    }
+                     physDev->dc_rect = data->dc_rect;
+                     physDev->drawable = data->drawable;
+                     XFreeGC( gdi_display, physDev->gc );
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -498,6 +498,40 @@
+     }
+ }
+ 
++/* Private Qt EGL path. Keep Wine's WGL indices, child visuals and
++ * GLX contexts unchanged. Wine EGL uses EGL_KHR_no_config_context. */
++int ktn_alpha_format( int format, XVisualInfo *visual )
++{
++    static const EGLint match[] = { EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE,
++        EGL_DEPTH_SIZE, EGL_STENCIL_SIZE, EGL_SAMPLES, EGL_SAMPLE_BUFFERS,
++        EGL_RENDERABLE_TYPE, EGL_COLOR_BUFFER_TYPE, EGL_CONFIG_CAVEAT };
++    EGLint values[ARRAY_SIZE(match)], value;
++    EGLConfig source, next;
++    unsigned int i, j;
++    XVisualInfo candidate;
++
++    if (!funcs || !funcs->egl_handle || !egl || !egl->config_count) return 0;
++    /* A format of zero probes for ARGB support before the first map. */
++    source = format ? egl_config_for_format( format ) : NULL;
++    for (j = 0; source && j < ARRAY_SIZE(match); j++)
++        if (!funcs->p_eglGetConfigAttrib( egl->display, source, match[j], &values[j] )) return 0;
++    for (i = 0; i < egl->config_count; i++)
++    {
++        next = egl->configs[i];
++        if (!funcs->p_eglGetConfigAttrib( egl->display, next, EGL_ALPHA_SIZE, &value ) || value != 8 ||
++            !funcs->p_eglGetConfigAttrib( egl->display, next, EGL_SURFACE_TYPE, &value ) || !(value & EGL_WINDOW_BIT))
++            continue;
++        for (j = 0; source && j < ARRAY_SIZE(match); j++)
++            if (!funcs->p_eglGetConfigAttrib( egl->display, next, match[j], &value ) || value != values[j]) break;
++        if ((source && j != ARRAY_SIZE(match)) || !visual_from_pixel_format( i + 1, &candidate )) continue;
++        if (candidate.depth != 32 || candidate.class != TrueColor || candidate.red_mask != 0xff0000 ||
++            candidate.green_mask != 0xff00 || candidate.blue_mask != 0xff) continue;
++        if (visual) *visual = candidate;
++        return i + 1;
++    }
++    return 0;
++}
++
+ static BOOL x11drv_egl_describe_pixel_format( int format, struct wgl_pixel_format *pf )
+ {
+     XVisualInfo visual;
+@@ -537,7 +571,7 @@
+     opengl_drawable_map_buffer( &gl->base, GL_FRONT_AND_BACK, GL_BACK );
+     if (gl->base.stereo) opengl_drawable_map_buffer( &gl->base, GL_FRONT_RIGHT, GL_BACK_RIGHT );
+ 
+-    if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, egl_config_for_format( format ),
++    if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, egl_config_for_format( surface->ktn_alpha_format ? surface->ktn_alpha_format : format ),
+                                                               (void *)surface->window, NULL )))
+     {
+         opengl_drawable_release( &gl->base );
+@@ -1568,6 +1602,11 @@
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
++int ktn_alpha_format( int format, XVisualInfo *visual )
++{
++    return 0;
++}
++
+ BOOL visual_from_pixel_format( int format, XVisualInfo *visual )
+ {
+     return FALSE;
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -522,6 +522,7 @@
+     DWORD ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
+ 
+     attr->colormap          = data->whole_colormap ? data->whole_colormap : default_colormap;
++    attr->background_pixel  = 0;
+     attr->save_under        = ((NtUserGetClassLongW( data->hwnd, GCL_STYLE ) & CS_SAVEBITS) != 0);
+     attr->bit_gravity       = NorthWestGravity;
+     attr->backing_store     = NotUseful;
+@@ -532,7 +533,7 @@
+     if (!(ex_style & WS_EX_TRANSPARENT)) attr->event_mask |= (PointerMotionMask | ButtonPressMask |
+                                                               ButtonReleaseMask | EnterWindowMask);
+ 
+-    return (CWSaveUnder | CWColormap | CWBorderPixel |
++    return ((data->ktn_translucent ? CWBackPixel : 0) | CWSaveUnder | CWColormap | CWBorderPixel |
+             CWEventMask | CWBitGravity | CWBackingStore);
+ }
+ 
+@@ -2419,6 +2420,7 @@
+     attr.win_gravity = NorthWestGravity;
+     attr.backing_store = NotUseful;
+     attr.border_pixel = 0;
++    attr.background_pixel = 0;
+ 
+     x = client_rect.left;
+     y = client_rect.top;
+@@ -2430,6 +2432,7 @@
+                                                data->whole_window ? data->whole_window : get_dummy_parent(),
+                                                x, y, cx, cy, 0, visual->depth, InputOutput,
+                                                visual->visual, CWBitGravity | CWWinGravity |
++                                               (data->ktn_translucent ? CWBackPixel : 0) |
+                                                CWBackingStore | CWColormap | CWBorderPixel, &attr );
+     if (data->client_window)
+     {
+@@ -2651,6 +2654,7 @@
+         if (changed & WS_EX_LAYERED) /* changing WS_EX_LAYERED resets attributes */
+         {
+             data->layered = FALSE;
++            data->ktn_translucent = FALSE;
+             set_window_visual( data, &default_visual, FALSE );
+             sync_window_opacity( data->display, data->whole_window, 0, 0 );
+         }
+@@ -3071,7 +3075,7 @@
+ void X11DRV_GetDC( HDC hdc, HWND hwnd, HWND top, const RECT *win_rect,
+                    const RECT *top_rect, DWORD flags )
+ {
+-    struct x11drv_escape_set_drawable escape;
++    struct x11drv_escape_set_drawable escape = {0};
+     struct x11drv_win_data *data;
+     int offset;
+ 
+@@ -3088,6 +3092,7 @@
+     {
+         escape.drawable = data->whole_window;
+         escape.visual = data->vis;
++        escape.ktn_translucent = data->ktn_translucent;
+ 
+         if ((offset = data->rects.window.left - data->rects.visible.left) > 0)
+             OffsetRect( &escape.dc_rect, offset, 0 );
+@@ -3114,10 +3119,11 @@
+  */
+ void X11DRV_ReleaseDC( HWND hwnd, HDC hdc )
+ {
+-    struct x11drv_escape_set_drawable escape;
++    struct x11drv_escape_set_drawable escape = {0};
+ 
+     escape.code = X11DRV_SET_DRAWABLE;
+     escape.drawable = root_window;
++    escape.visual = default_visual;
+     escape.mode = IncludeInferiors;
+     escape.dc_rect = NtUserGetVirtualScreenRect( MDT_DEFAULT );
+     OffsetRect( &escape.dc_rect, -2 * escape.dc_rect.left, -2 * escape.dc_rect.top );
+@@ -3491,6 +3497,41 @@
+ }
+ 
+ 
++static BOOL ktn_owned_popup( HWND hwnd, const char *target )
++{
++    static const char *const classes[] = { "Qt6103QWindowToolTipSaveBitsOwnDC",
++        "Qt6103QWindowPopupDropShadowSaveBitsOwnDC", "Qt6103QWindowToolSaveBitsOwnDC" };
++    const UNICODE_STRING *image;
++    WCHAR path[1024], buf[64];
++    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++    ULONG bytes;
++    int len, pos;
++    unsigned int i;
++
++    if (!target || !*target || !hwnd || NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId())
++        return FALSE;
++
++    if ((NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & (WS_EX_LAYERED | WS_EX_TOOLWINDOW)) !=
++        (WS_EX_LAYERED | WS_EX_TOOLWINDOW) ||
++        (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & (WS_POPUP | WS_CHILD | WS_CAPTION)) != WS_POPUP ||
++        NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow() ||
++        NtUserGetDpiForWindow( hwnd ) != NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI )) return FALSE;
++
++    image = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
++    if (RtlUTF8ToUnicodeN( path, sizeof(path), &bytes, target, strlen(target) ) ||
++        !bytes || bytes != image->Length || memcmp( image->Buffer, path, bytes )) return FALSE;
++
++    len = NtUserGetClassName( hwnd, FALSE, &name );
++    if (len <= 0 || len >= ARRAY_SIZE(buf)) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(classes); i++)
++    {
++        if (len != strlen( classes[i] )) continue;
++        for (pos = 0; pos < len && buf[pos] == classes[i][pos]; pos++);
++        if (pos == len) return TRUE;
++    }
++    return FALSE;
++}
++
+ /***********************************************************************
+  *		SetLayeredWindowAttributes  (X11DRV.@)
+  *
+@@ -3502,7 +3543,16 @@
+ 
+     if (data)
+     {
+-        set_window_visual( data, &default_visual, FALSE );
++        /* Only the GUI thread may prepare the outer visual, before first map.
++         * Repeated opacity changes must not recreate an already visible window. */
++        if (!data->layered && flags == LWA_ALPHA && ktn_qt_option( "KTN_QT_POPUP_ALPHA" ) &&
++            data->pending_state.wm_state == WithdrawnState && !data->client_window &&
++            default_visual.depth == 24 && argb_visual.visual && usexcomposite &&
++            ktn_owned_popup( hwnd, getenv( "KTN_QT_IMAGE" ) ) && ktn_alpha_format( 0, NULL ))
++            data->ktn_translucent = TRUE;
++        if (flags & LWA_COLORKEY) data->ktn_translucent = FALSE;
++        if (data->ktn_translucent) set_window_visual( data, &argb_visual, TRUE );
++        else set_window_visual( data, &default_visual, FALSE );
+ 
+         if (data->whole_window)
+         {
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -127,6 +127,7 @@
+     X_PHYSPEN     pen;
+     X_PHYSBRUSH   brush;
+     int           depth;       /* bit depth of the DC */
++    BOOL          ktn_argb_dc; /* DC currently bound to an ARGB popup */
+     ColorShifts  *color_shifts; /* color shifts of the DC */
+     int           exposures;   /* count of graphics exposures operations */
+ } X11DRV_PDEVICE;
+@@ -291,6 +292,7 @@
+ extern BOOL shape_layered_windows;
+ extern const struct gdi_dc_funcs *X11DRV_XRender_Init(void);
+ 
++extern int ktn_alpha_format( int format, XVisualInfo *visual );
+ extern BOOL visual_from_pixel_format( int format, XVisualInfo *visual );
+ 
+ extern UINT X11DRV_OpenGLInit( UINT, const struct opengl_funcs *, const struct opengl_driver_funcs ** );
+@@ -355,6 +357,7 @@
+     Drawable                 drawable;     /* X drawable */
+     int                      mode;         /* ClipByChildren or IncludeInferiors */
+     RECT                     dc_rect;      /* DC rectangle relative to drawable */
++    BOOL                     ktn_translucent; /* private ARGB popup */
+     XVisualInfo              visual;       /* X visual used by drawable, may be unspecified if no change is needed */
+ };
+ 
+@@ -368,6 +371,7 @@
+ struct x11drv_client_surface
+ {
+     struct client_surface client;
++    int ktn_alpha_format;
+     XWindowChanges changes;
+     Colormap colormap;
+     Window window;
+@@ -708,6 +712,7 @@
+     UINT        reparenting : 1; /* window is being reparented, likely from a decoration change */
+     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
+     UINT        ktn_wm_resize : 1;
++    UINT        ktn_translucent : 1;
+     POINT       ktn_minimum, ktn_maximum;
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;

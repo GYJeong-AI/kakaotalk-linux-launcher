@@ -1,0 +1,20 @@
+From: KTN local build
+Date: Thu, 17 Dec 2026 14:43:00 +0000
+Subject: [PATCH] winex11: keep the fallback tray off the taskbar
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-17.
+
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1526,7 +1526,10 @@
+         new_state |= (1 << NET_WM_STATE_ABOVE);
+     if (!data->add_taskbar)
+     {
+-        if (data->skip_taskbar || (ex_style & WS_EX_NOACTIVATE)
++        /* An XEmbed manager may be absent or restart. Keep Wine's
++         * standalone tray accessible without creating a second app in
++         * the task switcher. This handle is set by SystrayDockInit. */
++        if (data->hwnd == systray_hwnd || data->skip_taskbar || (ex_style & WS_EX_NOACTIVATE)
+             || (ex_style & WS_EX_TOOLWINDOW && !(ex_style & WS_EX_APPWINDOW)))
+             new_state |= (1 << NET_WM_STATE_SKIP_TASKBAR) | (1 << NET_WM_STATE_SKIP_PAGER) | (1 << KDE_NET_WM_STATE_SKIP_SWITCHER);
+         else if (!(ex_style & WS_EX_APPWINDOW) && NtUserGetWindowRelative( data->hwnd, GW_OWNER ))

@@ -1,0 +1,114 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 09:24:00 +0000
+Subject: [PATCH] winex11, server: bound delays of coarse timers during Qt resize
+
+Wine 12.0-rc2, KTN local changes, LGPL-2.1-or-later. 2026-12-18.
+Keep the expired posted-events timer selective, but let the first
+overdue, ordinary Qt timer progress too. Only during the same opt-in
+mouse resize, on this thread's internal message window. Do not
+fast-forward a timer or alter ordinary message retrieval.
+
+--- a/include/wine/ktn_timer.h
++++ b/include/wine/ktn_timer.h
+@@ -10,6 +10,10 @@
+ #define KTN_PM_QT_TIMER 0x4000
+ #define KTN_QT_TIMER_QUERY ((QS_TIMER << 16) | PM_NOYIELD | KTN_PM_QT_TIMER)
+ 
++/* First overdue coarse timer on this Qt dispatcher, in queue order. */
++#define KTN_PM_QT_COARSE 0x2000
++#define KTN_QT_COARSE_QUERY ((QS_TIMER << 16) | PM_NOYIELD | KTN_PM_QT_COARSE)
++
+ /* Qt 6.10.3 qeventdispatcher_win.cpp, SendPostedEventsTimerId. */
+ #define KTN_QT_POSTED_ID(id, type) ((id) == ~1u || (id) == ~(type)1)
+ 
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -1499,6 +1499,26 @@
+            !NtUserPeekMessage( &msg, 0, WM_LBUTTONDOWN, WM_XBUTTONDBLCLK, PM_NOYIELD | PM_QS_INPUT );
+ }
+ 
++/* A busy WM_PAINT stream may also suppress Qt's ordinary coarse timers.
++ * Once per 16 ms at most, after the posted-events check. The server
++ * enforces both the selector and the minimum delay, on peek and removal.
++ * This never invokes an arbitrary timer callback or posts a message. */
++static BOOL ktn_qt_overdue_timer( HWND dispatcher, DWORD *last, MSG *msg )
++{
++    const UINT flags = KTN_QT_COARSE_QUERY;
++    DWORD now = NtGetTickCount();
++    MSG queued;
++
++    if (now - *last < 16) return FALSE;
++    *last = now;
++    if (!ktn_qt_no_pending_input() || !ktn_qt_dispatcher( dispatcher ) ||
++        !NtUserPeekMessage( &queued, dispatcher, WM_TIMER, WM_TIMER, flags ) ||
++        queued.hwnd != dispatcher || queued.message != WM_TIMER || queued.lParam ||
++        !queued.wParam || queued.wParam > INT_MAX || !ktn_qt_no_pending_input())
++        return FALSE;
++    return NtUserPeekMessage( msg, dispatcher, WM_TIMER, WM_TIMER, PM_REMOVE | flags );
++}
++
+ /* Qt checks for a pending release at WM_EXITSIZEMOVE and finalizes the
+  * drag itself. Delivering the initiating button-up during the loop as
+  * well produces a second release. Mirror the win32u SC_SIZE loop.
+@@ -1508,7 +1528,7 @@
+     BOOL prefer_timer = resize && ktn_qt_option( "KTN_QT_DISPATCH" );
+     BOOL by_id = prefer_timer && ktn_qt_option( "KTN_QT_TIMER" );
+     HWND dispatcher = 0;
+-    DWORD last_qt = 0;
++    DWORD last_qt = 0, last_coarse = 0;
+     Window root, child;
+     unsigned int xstate;
+     int retries = 0;
+@@ -1522,6 +1542,7 @@
+         for (n = 0; n < 64; n++)
+         {
+             if (!(dispatcher && ktn_qt_deferred_event( dispatcher, &last_qt, &msg, ktn_qt_no_pending_input, by_id )) &&
++                !(by_id && dispatcher && ktn_qt_overdue_timer( dispatcher, &last_coarse, &msg )) &&
+                 !NtUserPeekMessage( &msg, 0, 0, 0, PM_REMOVE )) break;
+             if (prefer_timer && !dispatcher && msg.message == WM_USER + 1 && ktn_qt_dispatcher( msg.hwnd ))
+                 dispatcher = msg.hwnd;
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -1568,21 +1568,28 @@
+ /* find an expired timer matching the filtering parameters */
+ static struct timer *find_expired_timer( struct msg_queue *queue, user_handle_t win,
+                                          unsigned int get_first, unsigned int get_last,
+-                                         int remove, int qt_posted )
++                                         int remove, unsigned int qt_query )
+ {
+     struct timer *timer;
+ 
+     /* Only Qt's private lookup. Normal PM_REMOVE must continue to service
+      * unrelated timers, even if the private one isn't eligible. */
+-    if (qt_posted && (queue->quit_message ||
++    if (qt_query && (queue->quit_message ||
+         (queue->shared->wake_bits & (QS_KEY | QS_MOUSEBUTTON | QS_SENDMESSAGE)))) return NULL;
+     LIST_FOR_EACH_ENTRY( timer, &queue->expired_timers, struct timer, entry )
+     {
+         if (win && timer->win != win) continue;
+-        if (qt_posted && (timer->lparam || timer->rate != USER_TIMER_MINIMUM ||
++        if (qt_query == KTN_QT_TIMER_QUERY && (timer->lparam || timer->rate != USER_TIMER_MINIMUM ||
+             !KTN_QT_POSTED_ID( timer->id, lparam_t ))) continue;
+         if (check_msg_filter( timer->msg, get_first, get_last ))
+         {
++            /* Foreign event loops reach ordinary Qt timers after paints.
++             * Consider only the first expired timer on the dispatcher.
++             * Qt 6.10.3 uses positive int IDs and Win32 coarse timers
++             * for periods above 20 ms. Negative 'when' is monotonic. */
++            if (qt_query == KTN_QT_COARSE_QUERY &&
++                (timer->lparam || timer->id < 1 || timer->id > INT_MAX || timer->rate <= 20 ||
++                 timer->when >= 0 || monotonic_time + timer->when < 16 * 10000)) return NULL;
+             if (remove) restart_timer( queue, timer );
+             return timer;
+         }
+@@ -3384,7 +3391,9 @@
+         (timer = find_expired_timer( queue, get_win, req->get_first,
+                                      req->get_last, (req->flags & PM_REMOVE),
+                                      get_win && req->get_first == WM_TIMER && req->get_last == WM_TIMER &&
+-                                     (req->flags & ~PM_REMOVE) == KTN_QT_TIMER_QUERY )))
++                                     ((req->flags & ~PM_REMOVE) == KTN_QT_TIMER_QUERY ||
++                                      (req->flags & ~PM_REMOVE) == KTN_QT_COARSE_QUERY)
++                                     ? (req->flags & ~PM_REMOVE) : 0 )))
+     {
+         reply->type   = MSG_POSTED;
+         reply->win    = timer->win;

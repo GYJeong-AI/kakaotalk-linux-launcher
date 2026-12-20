@@ -1,0 +1,231 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 04:54:00 +0000
+Subject: [PATCH] imm32,winex11: finish a Qt Hangul preedit once on focus loss
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-18.
+With an explicit target image and matching Qt 6.10.3 window, commit
+a live one-character Hangul preedit before IMM discards its context.
+Match at most one duplicate result from the same XIC after focus loss.
+Keep cancellation, physical keys and subsequent preedits independent.
+
+--- a/dlls/imm32/ime.c
++++ b/dlls/imm32/ime.c
+@@ -532,12 +532,53 @@
+     return TRUE;
+ }
+ 
++/* The Qt Windows input context discards an unfinished preedit on
++ * WM_IME_ENDCOMPOSITION. Complete one live Hangul cluster on its
++ * original window before the shared context is deactivated. Do not
++ * touch other applications, layouts or explicit cancellation paths. */
++static BOOL ktn_hangul_focus_loss( HIMC himc )
++{
++    static const WCHAR *const classes[] = { L"Qt6103QWindow", L"Qt6103QWindowIcon",
++                                     L"Qt6103QWindowOwnDC", L"Qt6103QWindowOwnDCIcon" };
++    WCHAR target[1024], module[1024], name[64], ch;
++    struct ime_private *priv;
++    INPUTCONTEXT *ctx;
++    HWND hwnd;
++    unsigned int i;
++    DWORD size;
++    BOOL active = FALSE;
++
++    if (!himc || !(ctx = ImmLockIMC( himc ))) return FALSE;
++    hwnd = ctx->hWnd;
++    if ((priv = ImmLockIMCC( ctx->hPrivate )))
++    {
++        active = priv->in_composition;
++        ImmUnlockIMCC( ctx->hPrivate );
++    }
++    ImmUnlockIMC( himc );
++    if (!active || !hwnd || GetWindowThreadProcessId( hwnd, NULL ) != GetCurrentThreadId()
++        || GetFocus() == hwnd) return FALSE;
++    size = GetEnvironmentVariableW( L"KTN_HANGUL_IMAGE", target, ARRAY_SIZE(target) );
++    if (!size || size >= ARRAY_SIZE(target) || GetModuleFileNameW( NULL, module, ARRAY_SIZE(module) ) != size
++        || wcscmp( target, module ) || !GetClassNameW( hwnd, name, ARRAY_SIZE(name) )) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(classes); i++) if (!wcscmp( classes[i], name )) break;
++    if (i == ARRAY_SIZE(classes)) return FALSE;
++
++    if (ImmGetCompositionStringW( himc, GCS_COMPSTR, NULL, 0 ) != sizeof(ch)
++        || ImmGetCompositionStringW( himc, GCS_COMPSTR, &ch, sizeof(ch) ) != sizeof(ch)) return FALSE;
++    if (!((ch >= 0xac00 && ch <= 0xd7a3) || (ch >= 0x3131 && ch <= 0x3163))) return FALSE;
++    NtUserNotifyIMEStatus( hwnd, KTN_HANGUL_FINISH | ch );
++    return TRUE;
++}
++
+ BOOL WINAPI ImeSetActiveContext( HIMC himc, BOOL flag )
+ {
+     INPUTCONTEXT *ctx;
+     UINT msg;
+ 
+     TRACE( "himc %p, flag %#x stub!\n", himc, flag );
++    if (!flag && ktn_hangul_focus_loss( himc ))
++        ImmNotifyIME( himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0 );
+     if (!flag && (msg = ime_set_composition_status( himc, FALSE )))
+     {
+         if ((ctx = ImmLockIMC( himc )))
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -663,6 +663,10 @@
+ 
+ /* not compatible with Windows */
+ #define MAKE_FNID(index) ((WORD)(0x8000 | (index)))
++
++/* Private paired KTN IMM and X11 driver hint. LOWORD is the
++ * single pending Hangul character. Not an IME on/off request. */
++#define KTN_HANGUL_FINISH 0x4b540000u
+ 
+ /* builtin IME driver calls */
+ enum wine_ime_call
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -419,6 +419,9 @@
+     HWND     ktn_press_hwnd;       /* Unconsumed Qt drag origin on this display */
+     POINT    ktn_press_root;
+     DWORD    ktn_press_time;
++    XIC      ktn_preedit_xic;
++    XIC      ktn_echo_xic;        /* result already delivered on focus loss */
++    WCHAR    ktn_echo_char;
+     XIM      xim;                  /* input method */
+     HWND     last_xic_hwnd;        /* last xic window */
+     XFontSet font_set;             /* international text drawing font set */
+@@ -938,7 +941,8 @@
+ extern BOOL xim_init( const WCHAR *input_style );
+ extern void xim_thread_attach( struct x11drv_thread_data *data );
+ extern BOOL xim_in_compose_mode(void);
+-extern void xim_set_result_string( HWND hwnd, const char *str, UINT count );
++extern void ktn_forget_xic( XIC xic );
++extern void xim_set_result_string( HWND hwnd, XIC xic, const char *str, UINT count );
+ extern XIC X11DRV_get_ic( HWND hwnd );
+ extern void xim_set_focus( HWND hwnd, BOOL focus );
+ 
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -2562,6 +2562,7 @@
+     if (data->xic)
+     {
+         XUnsetICFocus( data->xic );
++        ktn_forget_xic( data->xic );
+         XDestroyIC( data->xic );
+         data->xic = 0;
+     }
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -1569,7 +1569,7 @@
+ 
+     if (status == XLookupChars)
+     {
+-        xim_set_result_string( hwnd, Str, ascii_chars );
++        xim_set_result_string( hwnd, xic, Str, ascii_chars );
+         if (buf != Str)
+             free( Str );
+         return TRUE;
+--- a/dlls/winex11.drv/xim.c
++++ b/dlls/winex11.drv/xim.c
+@@ -143,8 +143,24 @@
+     ime_comp_buf[len + diff] = 0;
+ }
+ 
+-void xim_set_result_string( HWND hwnd, const char *str, UINT count )
+-{
++static void ktn_clear_echo( struct x11drv_thread_data *thread )
++{
++    thread->ktn_echo_xic = NULL;
++    thread->ktn_echo_char = 0;
++}
++
++void ktn_forget_xic( XIC xic )
++{
++    struct x11drv_thread_data *thread = x11drv_thread_data();
++
++    if (!thread) return;
++    if (thread->ktn_preedit_xic == xic) thread->ktn_preedit_xic = NULL;
++    if (thread->ktn_echo_xic == xic) ktn_clear_echo( thread );
++}
++
++void xim_set_result_string( HWND hwnd, XIC xic, const char *str, UINT count )
++{
++    struct x11drv_thread_data *thread = x11drv_thread_data();
+     WCHAR *output;
+     DWORD len;
+ 
+@@ -154,6 +170,21 @@
+     len = ntdll_umbstowcs( str, count, output, count );
+     output[len] = 0;
+ 
++    if (thread && thread->ktn_echo_xic == xic && xic)
++    {
++        const XEvent *event = thread->current_event;
++        /* IBus sends the result of XUnsetICFocus as a keycode-zero
++         * KeyPress. A physical key, another preedit or an unrelated
++         * result must never be mistaken for the focus echo. */
++        BOOL echo = event && event->type == KeyPress && !event->xkey.keycode &&
++                    len == 1 && *output == thread->ktn_echo_char;
++        ktn_clear_echo( thread );
++        if (echo)
++        {
++            free( output );
++            return;
++        }
++    }
+     post_ime_update( hwnd, 0, NULL, output );
+ 
+     free( output );
+@@ -187,6 +218,11 @@
+ 
+     TRACE( "xic %p, hwnd %p, arg %p\n", xic, hwnd, arg );
+ 
++    if (x11drv_thread_data())
++    {
++        ktn_clear_echo( x11drv_thread_data() );
++        x11drv_thread_data()->ktn_preedit_xic = xic;
++    }
+     if ((ime_comp_buf = realloc( ime_comp_buf, sizeof(WCHAR) ))) *ime_comp_buf = 0;
+     else ERR( "Failed to allocate preedit buffer\n" );
+ 
+@@ -205,6 +241,8 @@
+ 
+     TRACE( "xic %p, hwnd %p, arg %p\n", xic, hwnd, arg );
+ 
++    if (x11drv_thread_data() && x11drv_thread_data()->ktn_preedit_xic == xic)
++        x11drv_thread_data()->ktn_preedit_xic = NULL;
+     free( ime_comp_buf );
+     ime_comp_buf = NULL;
+ 
+@@ -363,9 +401,27 @@
+     XVaNestedList attr;
+     XIC xic;
+ 
+-    TRACE( "hwnd %p, status %#x\n", hwnd, status );
++    if ((status & 0xffff0000u) != KTN_HANGUL_FINISH)
++        TRACE( "hwnd %p, status %#x\n", hwnd, status );
+ 
+     if (!(xic = X11DRV_get_ic( hwnd ))) return;
++
++    /* A normal X11 FocusOut during a preedit is ignored for popup
++     * support. The real Qt focus change has already been confirmed by
++     * IMM. Finish that same composition, so it cannot be replayed. */
++    if ((status & 0xffff0000u) == KTN_HANGUL_FINISH)
++    {
++        struct x11drv_thread_data *thread = x11drv_thread_data();
++        if (thread && thread->ktn_preedit_xic == xic && ime_comp_buf &&
++            ime_comp_buf[0] == LOWORD(status) && !ime_comp_buf[1])
++        {
++            thread->ktn_echo_xic = xic;
++            thread->ktn_echo_char = LOWORD(status);
++            XUnsetICFocus( xic );
++            XFlush( thread->display );
++        }
++        return;
++    }
+ 
+     if ((attr = XVaCreateNestedList( 0, XNPreeditState, state, NULL )))
+     {
+@@ -498,6 +554,7 @@
+ 
+     TRACE( "xic %p, hwnd %p, arg %p\n", xic, hwnd, arg );
+ 
++    ktn_forget_xic( xic );
+     if ((data = get_win_data( hwnd )))
+     {
+         if (data->xic == xic) data->xic = NULL;

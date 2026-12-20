@@ -1,0 +1,184 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 13:41:00 +0000
+Subject: [PATCH] win32u: bound rapid GL submissions during and after scoped resizing
+
+Wine 12.0-rc2, KTN local changes, LGPL-2.1-or-later. 2026-12-18.
+Requires KTN_QT_PACING=1 and KTN_QT_WM_RESIZE=1. WIN_KTN_QT_RESIZE is
+limited by the preceding patches to mouse sizing of the specified
+application and Qt window. Only a separate rendering thread attempting
+to swap faster than the bounds may wait. The application retains its
+requested interval. Keep state on the thread and reset on window change.
+
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -27,6 +27,7 @@
+ #include <pthread.h>
+ #include <dlfcn.h>
+ #include <unistd.h>
++#include <time.h>
+ 
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -41,6 +42,12 @@
+ 
+ struct opengl_thread_data
+ {
++    HWND                    ktn_window;
++    long long               ktn_last_ns;
++    long long               ktn_start_ns;
++    unsigned int            ktn_run;
++    unsigned int            ktn_remaining;
++    BOOL                    ktn_dragging;
+     struct opengl_context  *core_context;    /* dummy core context when no client context is active */
+     struct opengl_context  *compat_context;  /* dummy COMPATIBILITY context when no client context is active */
+     struct opengl_context  *noerror_context; /* dummy NO_ERROR context when no client context is active */
+@@ -3184,12 +3191,13 @@
+     return TRUE;
+ }
+ 
+-static int get_window_swap_interval( HWND hwnd )
++static int get_window_swap_interval( HWND hwnd, BOOL *pressed )
+ {
+     int interval;
+     WND *win;
+ 
+     if (!hwnd || !(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return 0;
++    if (pressed) *pressed = (win->flags & WIN_KTN_QT_RESIZE) && win->swap_interval == 1;
+     interval = (win->flags & WIN_KTN_QT_RESIZE) ? 0 : win->swap_interval;
+     release_win_ptr( win );
+ 
+@@ -3305,7 +3313,7 @@
+     int interval;
+ 
+     if (!draw->client) return flush_memory_pbuffer( flush );
+-    interval = get_window_swap_interval( draw->hwnd );
++    interval = get_window_swap_interval( draw->hwnd, NULL );
+     if (flags & GL_FLUSH_FORCE_SWAP) interval = 0;
+ 
+     TRACE( "context %p, hwnd %p, interval %d, flush %p, flags %#x\n", context, draw->hwnd, interval, flush, flags );
+@@ -3323,9 +3331,108 @@
+     return TRUE;
+ }
+ 
++/* Bound bursts on a separate render thread, only for opt-in Qt resizes
++ * with requested swap interval 1. Ordinary swaps take the early return.
++ * No window, GL driver or server lock is held across the one-shot wait. */
++static int ktn_resize_interval( HWND hwnd, long long *deadline )
++{
++    struct opengl_thread_data *data = get_user_thread_info()->opengl_data;
++    BOOL resizing = FALSE;
++    int interval = get_window_swap_interval( hwnd, &resizing );
++    const char *pace, *wm;
++    struct timespec ts;
++    long long now, elapsed, minimum;
++    DWORD owner;
++
++    if (!data) return interval;
++    if (!resizing && !data->ktn_window) return interval;
++    if (!resizing && (data->ktn_window != hwnd || interval != 1)) goto reset;
++
++    wm = getenv( "KTN_QT_WM_RESIZE" );
++    pace = getenv( "KTN_QT_PACING" );
++    if (!wm || strcmp( wm, "1" ) || !pace || strcmp( pace, "1" )) goto reset;
++    if (!(owner = NtUserGetWindowThread( hwnd, NULL )) || owner == GetCurrentThreadId()) goto reset;
++    if (clock_gettime( CLOCK_MONOTONIC, &ts )) goto reset;
++    now = (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
++    elapsed = now - data->ktn_last_ns;
++    if (resizing)
++    {
++        /* Six submissions within 8 ms. Discard history on a window
++         * change, a new gesture or an idle interval of at least 20 ms. */
++        if (hwnd != data->ktn_window || !data->ktn_dragging || elapsed < 0 || elapsed >= 20000000 ||
++            (data->ktn_run < 6 && now - data->ktn_start_ns >= 8000000))
++        {
++            data->ktn_start_ns = now;
++            data->ktn_run = 1;
++        }
++        else if (data->ktn_run < 6) ++data->ktn_run;
++        data->ktn_dragging = TRUE;
++        minimum = data->ktn_run == 6 ? 3000000 : 0;
++    }
++    else
++    {
++        /* The application is switching back to interval 1. Only pace
++         * a fast transition, for at most three submissions. */
++        if (elapsed < 0 || elapsed >= 5000000) goto reset;
++        if (data->ktn_dragging)
++        {
++            if (elapsed >= 2000000) goto reset;
++            data->ktn_dragging = FALSE;
++            data->ktn_remaining = 3;
++        }
++        if (!data->ktn_remaining) goto reset;
++        minimum = 5000000;
++    }
++    if (resizing && minimum && elapsed < minimum)
++        *deadline = data->ktn_last_ns + minimum;
++    else if (!resizing)
++    {
++        BOOL current = FALSE;
++        ts.tv_sec = 0;
++        ts.tv_nsec = minimum - elapsed;
++        /* Do not compensate for interruptions or reuse a stale interval. */
++        nanosleep( &ts, NULL );
++        interval = get_window_swap_interval( hwnd, &current );
++        if (current || interval != 1 || !--data->ktn_remaining || clock_gettime( CLOCK_MONOTONIC, &ts )) goto reset;
++        now = (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
++    }
++    data->ktn_window = hwnd;
++    data->ktn_last_ns = now;
++    return interval;
++
++reset:
++    data->ktn_window = NULL;
++    return interval;
++}
++
++/* Return the current image immediately and account for time spent in
++ * the driver. Never hold up a finished frame to pace the following one. */
++static void ktn_after_swap( HWND hwnd, long long deadline )
++{
++    struct opengl_thread_data *data = get_user_thread_info()->opengl_data;
++    struct timespec ts;
++    long long delay;
++    BOOL resizing = FALSE;
++
++    if (!data || data->ktn_window != hwnd) return;
++    get_window_swap_interval( hwnd, &resizing );
++    if (!resizing || clock_gettime( CLOCK_MONOTONIC, &ts )) goto reset;
++    delay = deadline - (long long)ts.tv_sec * 1000000000 - ts.tv_nsec;
++    if (delay <= 0 || delay > 3000000) return;
++    ts.tv_sec = 0;
++    ts.tv_nsec = delay;
++    nanosleep( &ts, NULL );
++    if (clock_gettime( CLOCK_MONOTONIC, &ts )) goto reset;
++    data->ktn_last_ns = (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
++    return;
++reset:
++    data->ktn_window = NULL;
++}
++
+ static BOOL win32u_wglSwapBuffers( HDC hdc )
+ {
+     struct opengl_context *context = NtCurrentTeb()->glContext;
++    long long deadline = 0;
+     struct opengl_drawable *draw;
+     int interval;
+     HWND hwnd;
+@@ -3333,7 +3440,7 @@
+ 
+     if (!(hwnd = NtUserWindowFromDC( hdc ))) return flush_memory_pbuffer( funcs->p_glFlush );
+ 
+-    interval = get_window_swap_interval( hwnd );
++    interval = ktn_resize_interval( hwnd, &deadline );
+ 
+     TRACE( "context %p, hwnd %p, hdc %p, interval %d\n", context, hwnd, hdc, interval );
+ 
+@@ -3347,6 +3454,7 @@
+     opengl_drawable_flush( draw, 0 );
+     ret = opengl_drawable_swap( draw );
+     opengl_drawable_release( draw );
++    if (ret && deadline) ktn_after_swap( hwnd, deadline );
+ 
+     return ret;
+ }

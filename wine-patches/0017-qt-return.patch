@@ -1,0 +1,185 @@
+Modified Wine 12.0-rc2, 2026-12-20. LGPL-2.1-or-later.
+
+KTN17 local test, LGPL-2.1-or-later. Apply after 0015, without 0016.
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -429,6 +429,10 @@
+     DWORD    ktn_release_start;
+     DWORD    ktn_last_release;
+     BOOL     ktn_recent_release;
++    HWND     ktn_return_hwnd;
++    Window   ktn_return_xid;
++    DWORD    ktn_return_time;
++    BOOL     ktn_deferred_focus;
+     XIC      ktn_preedit_xic;
+     XIC      ktn_echo_xic;        /* result already delivered on focus loss */
+     WCHAR    ktn_echo_char;
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -906,6 +906,23 @@
+     /* ignore wm specific NotifyUngrab / NotifyGrab events w.r.t focus */
+     if (event->mode == NotifyGrab || event->mode == NotifyUngrab) return FALSE;
+ 
++    if (event->mode == NotifyNormal && x11drv_thread_data()->ktn_return_hwnd == hwnd)
++    {
++        struct x11drv_thread_data *data = x11drv_thread_data();
++        Window focus;
++        int revert;
++
++        if (XGetInputFocus( event->display, &focus, &revert ) && focus != data->ktn_return_xid)
++        {
++            data->ktn_return_hwnd = NULL;
++            if (data->ktn_deferred_focus && hwnd == NtUserGetForegroundWindow())
++            {
++                TRACE( "ktn release dialog owner %p\n", hwnd );
++                NtUserPostMessage( hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0 );
++            }
++            data->ktn_deferred_focus = FALSE;
++        }
++    }
+     focus_out( event->display, hwnd );
+     return TRUE;
+ }
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1747,6 +1747,18 @@
+     }
+     if (!(old_style & WS_MINIMIZE) && (new_style & WS_MINIMIZE))
+     {
++        /* Mutter may publish IconicState between the map and the reply to
++         * our activation. Let the pending WM reply drive the next update
++         * instead of minimizing the foreground and activating its sibling.
++         * Do not cache, discard or overwrite the WM state. */
++        struct x11drv_thread_data *thread = x11drv_thread_data();
++        if (thread && thread->net_active_window_serial &&
++            thread->pending_state.net_active_window == data->whole_window &&
++            thread->ktn_return_hwnd == data->hwnd &&
++            thread->ktn_return_xid == data->whole_window &&
++            NtGetTickCount() - thread->ktn_return_time <= 100 &&
++            NtUserGetForegroundWindow() == data->hwnd)
++            return 0;
+         if ((old_style & WS_MINIMIZEBOX) && !(old_style & WS_DISABLED))
+         {
+             TRACE( "minimizing win %p/%lx\n", data->hwnd, data->whole_window );
+@@ -1862,6 +1874,28 @@
+     {
+         *foreground = hwnd_from_window( thread_data->display, thread_data->current_state.net_active_window );
+         if (*foreground == old_foreground) *foreground = 0;
++        /* If the old property refers to a WM intermediary but the keyboard
++         * has already returned, keep the owner until the matching property.
++         * A genuine focus transfer still follows the original path. */
++        if (thread_data->ktn_return_hwnd == old_foreground && *foreground &&
++            (*foreground == NtUserGetDesktopWindow() ||
++             ktn_qt_target( *foreground, getenv( "KTN_QT_IMAGE" ) )) &&
++            (NtUserGetWindowLongW( old_foreground, GWL_STYLE ) &
++             (WS_VISIBLE | WS_MINIMIZE | WS_DISABLED | WS_CHILD)) == WS_VISIBLE &&
++            !(NtUserGetWindowLongW( old_foreground, GWL_EXSTYLE ) & WS_EX_NOACTIVATE) &&
++            NtGetTickCount() - thread_data->ktn_return_time <= 500)
++        {
++            Window focus = None;
++            int revert;
++            if (XGetInputFocus( thread_data->display, &focus, &revert ) &&
++                focus == thread_data->ktn_return_xid &&
++                X11DRV_get_whole_window( old_foreground ) == focus)
++            {
++                TRACE( "ktn defer dialog owner %p\n", old_foreground );
++                thread_data->ktn_deferred_focus = TRUE;
++                *foreground = 0;
++            }
++        }
+     }
+ 
+     if ((data = get_win_data( hwnd )))
+@@ -2040,6 +2074,11 @@
+                               current, expected, "", received, NULL ))
+         return;
+ 
++    if (data->ktn_return_hwnd && current_hwnd == data->ktn_return_hwnd)
++    {
++        data->ktn_return_hwnd = NULL;
++        data->ktn_deferred_focus = FALSE;
++    }
+     NtUserPostMessage( NtUserGetForegroundWindow(), WM_WINE_WINDOW_STATE_CHANGED, 0, 0 );
+ }
+ 
+@@ -2092,6 +2131,39 @@
+ 
+     if (!is_net_supported( x11drv_atom(_NET_ACTIVE_WINDOW) )) return;
+     if (!(window = X11DRV_get_whole_window( hwnd ))) return;
++    /* Track only transfers within a verified Qt UI thread. Include the
++     * forward owner -> dialog transition. A deferred request passes NULL.
++     * Never issue a new activation request from this code. */
++    if (data->ktn_return_hwnd != hwnd || data->ktn_return_xid != window || previous)
++    {
++        data->ktn_return_hwnd = NULL;
++        data->ktn_deferred_focus = FALSE;
++    }
++    if (previous != hwnd && ktn_qt_option( "KTN_QT_RETURN_FOCUS" ) &&
++        ktn_qt_target( hwnd, getenv( "KTN_QT_IMAGE" ) ) &&
++        !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & (WS_CHILD | WS_MINIMIZE | WS_DISABLED)) &&
++        !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE))
++    {
++        HWND owner = NtUserGetWindowRelative( hwnd, GW_OWNER );
++        BOOL track = !owner && (!previous || previous == NtUserGetDesktopWindow());
++
++        if (ktn_qt_target( previous, getenv( "KTN_QT_IMAGE" ) ))
++        {
++            HWND other = NtUserGetWindowRelative( previous, GW_OWNER );
++            UINT style = NtUserGetWindowLongW( previous, GWL_STYLE );
++            if (owner == previous && (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_POPUP))
++                track = TRUE;
++            if (other == hwnd && (style & (WS_POPUP | WS_CHILD | WS_VISIBLE)) == WS_POPUP)
++                track = TRUE;
++            if (!owner && !other && !(style & WS_CHILD)) track = TRUE;
++        }
++        if (track)
++        {
++            data->ktn_return_hwnd = hwnd;
++            data->ktn_return_xid = window;
++            data->ktn_return_time = NtGetTickCount();
++        }
++    }
+     if (data->pending_state.net_active_window == window) return;
+     if (window_set_pending_activate( hwnd, &withdrawn )) return;
+ 
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -590,6 +590,7 @@
+     EGLint attribs[3], *attrib = attribs;
+     struct wgl_pixel_format desc;
+     struct gl_drawable *gl;
++    EGLSurface egl_surface;
+ 
+     p_egl_describe_pixel_format( format, &desc );
+ 
+@@ -600,20 +601,22 @@
+     }
+     *attrib++ = EGL_NONE;
+ 
+-    if (!(gl = opengl_drawable_create( &x11drv_egl_surface_funcs, format, client, NULL ))) return FALSE;
++    /* Publish the client reference only after EGL creation. On failure the
++     * caller already returns this client to the unused surface list. */
++    if (!(egl_surface = funcs->p_eglCreateWindowSurface( egl->display, egl_config_for_format( surface->ktn_alpha_format ? surface->ktn_alpha_format : format ),
++                                                              (void *)surface->window, NULL ))) return FALSE;
++    if (!(gl = opengl_drawable_create( &x11drv_egl_surface_funcs, format, client, NULL )))
++    {
++        funcs->p_eglDestroySurface( egl->display, egl_surface );
++        return FALSE;
++    }
++    gl->base.surface = egl_surface;
+ 
+     opengl_drawable_map_buffer( &gl->base, GL_FRONT_LEFT, GL_BACK_LEFT );
+     opengl_drawable_map_buffer( &gl->base, GL_FRONT, GL_BACK );
+     opengl_drawable_map_buffer( &gl->base, GL_FRONT_AND_BACK, GL_BACK );
+     if (gl->base.stereo) opengl_drawable_map_buffer( &gl->base, GL_FRONT_RIGHT, GL_BACK_RIGHT );
+ 
+-    if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, egl_config_for_format( surface->ktn_alpha_format ? surface->ktn_alpha_format : format ),
+-                                                              (void *)surface->window, NULL )))
+-    {
+-        opengl_drawable_release( &gl->base );
+-        return FALSE;
+-    }
+-
+     TRACE( "Created drawable %s with client window %lx\n", debugstr_opengl_drawable( &gl->base ), surface->window );
+     XFlush( gdi_display );
+ 

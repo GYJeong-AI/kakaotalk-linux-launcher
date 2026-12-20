@@ -1,0 +1,55 @@
+From: KTN local build
+Date: Thu, 17 Dec 2026 16:19:00 +0000
+Subject: [PATCH] win32u: round the validated tray owner's top popup
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-17.
+Opt in with the verified full Windows UI path in KTN_TRAY_IMAGE.
+The menu owner is never located by its title. No background process.
+
+--- a/dlls/win32u/menu.c
++++ b/dlls/win32u/menu.c
+@@ -3091,6 +3091,35 @@
+     NtUserReleaseDC( 0, hdc );
+ }
+ 
++/* Scope this to one validated image and its tray command owner. Do not
++ * touch QMenus, generic #32768 menus, submenus, tooltips, or GNOME UI.
++ * Coordinates follow menu layout; Wine maps the region to the monitor. */
++static void ktn_round_tray_popup( HWND owner, const struct menu *menu )
++{
++    static const WCHAR tray[] = { 'T','r','a','y','C','o','n','t','e','x','t','M','e','n','u','M','e','s','s','a','g','e','W','i','n','d','o','w' };
++    const char *target = getenv( "KTN_TRAY_IMAGE" );
++    const UNICODE_STRING *image;
++    WCHAR buf[1024];
++    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++    DWORD pid;
++    ULONG len;
++    HRGN rgn;
++    int radius;
++
++    if (!target || !*target || menu->bScrolling || menu->Width < 48 || menu->Height < 32) return;
++    if (NtUserGetWindowThread( owner, &pid ) != GetCurrentThreadId() || pid != GetCurrentProcessId() ||
++        NtUserGetWindowRelative( menu->hWnd, GW_OWNER ) != owner ||
++        NtUserGetClassName( owner, FALSE, &name ) != ARRAY_SIZE(tray) || memcmp( tray, buf, sizeof(tray) ))
++        return;
++    image = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
++    if (RtlUTF8ToUnicodeN( buf, sizeof(buf), &len, target, strlen(target) ) ||
++        !len || len != image->Length || memcmp( image->Buffer, buf, len )) return;
++
++    radius = min( 9, max( 3, (4 * get_thread_dpi() + 48) / 96 ));
++    rgn = NtGdiCreateRoundRectRgn( 0, 0, menu->Width + 1, menu->Height + 1, 2 * radius, 2 * radius );
++    if (rgn && !NtUserSetWindowRgn( menu->hWnd, rgn, FALSE )) NtGdiDeleteObjectApp( rgn );
++}
++
+ static BOOL show_popup( HWND owner, HMENU hmenu, UINT id, UINT flags,
+                         int x, int y, INT xanchor, INT yanchor )
+ {
+@@ -3147,6 +3176,8 @@
+         top_popup = menu->hWnd;
+         top_popup_hmenu = hmenu;
+     }
++
++    if (top_popup == menu->hWnd && top_popup_hmenu == hmenu) ktn_round_tray_popup( owner, menu );
+ 
+     /* Display the window */
+     NtUserSetWindowPos( menu->hWnd, HWND_TOPMOST, x, y, menu->Width, menu->Height,

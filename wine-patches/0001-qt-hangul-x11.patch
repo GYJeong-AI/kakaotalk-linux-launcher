@@ -1,0 +1,157 @@
+From: KTN local build
+Date: Thu, 17 Dec 2026 14:12:00 +0000
+Subject: [PATCH] winex11, win32u: separate preedit state from XIM mode and sequence Qt keys
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-17.
+The paired modules share private event hints. No app binary changes.
+Use patch -p1 in the Wine source root.
+
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -3357,7 +3357,17 @@
+ {
+     BOOL drained = FALSE;
+ 
+-    if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
++    if (check_internal_bits( QS_DRIVER ))
++    {
++        if ((wake_mask || changed_mask) && !is_queue_signaled()) events_mask |= WINE_EVENT_WAIT;
++        drained = user_driver->pProcessEvents( events_mask );
++    }
++    else if (events_mask == QS_ALLINPUT && (wake_mask || changed_mask))
++    {
++        /* A synchronous Xlib request can read events off a rearmed fd.
++         * Check the already buffered queue before going to sleep. */
++        drained = user_driver->pProcessEvents( QS_ALLINPUT | WINE_EVENT_BUFFERED | WINE_EVENT_WAIT );
++    }
+ 
+     if (drained || !check_queue_masks( wake_mask, changed_mask ))
+     {
+@@ -3500,6 +3510,19 @@
+         return WAIT_FAILED;
+     }
+ 
++    /* Qt's Win32 dispatcher checks the empty queue with this nonblocking
++     * poll before flushing its accumulated QPA keys. An XIM commit, in
++     * contrast, is sent synchronously. In the X11 Qt case leave the
++     * remaining driver input for the next turn, once per forwarded key.
++     * Never skip handles, pending Win32 messages or blocking waits. */
++    if (!count && !timeout && mask == QS_ALLINPUT && flags == MWMO_ALERTABLE &&
++        user_driver->pProcessEvents( WINE_EVENT_TURN_END ))
++    {
++        LARGE_INTEGER zero = {0};
++        if (NtDelayExecution( TRUE, &zero ) == STATUS_USER_APC) return WAIT_IO_COMPLETION;
++        return WAIT_TIMEOUT;
++    }
++
+     /* add the queue to the handle list */
+     for (i = 0; i < count; i++) wait_handles[i] = normalize_std_handle( handles[i] );
+     wait_handles[count] = get_server_queue_handle();
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -372,6 +372,23 @@
+     int count;
+ 
+     if (!data) return FALSE;
++    if (mask == WINE_EVENT_TURN_END)
++    {
++        if (!data->ktn_forwarded_key || data->current_event) return FALSE;
++        data->ktn_forwarded_key = FALSE;
++        return TRUE;
++    }
++    if (mask & WINE_EVENT_WAIT)
++    {
++        data->ktn_forwarded_key = FALSE;
++        mask &= ~WINE_EVENT_WAIT;
++    }
++    if (data->ktn_forwarded_key) return FALSE;
++    if (mask == (QS_ALLINPUT | WINE_EVENT_BUFFERED))
++    {
++        if (data->current_event || !XEventsQueued( data->display, QueuedAlready )) return FALSE;
++        mask = QS_ALLINPUT;
++    }
+     if (data->current_event) mask = 0;  /* don't process nested events */
+ 
+     for (count = 0; XCheckIfEvent( data->display, &event, filter_event, (XPointer)(UINT_PTR)mask ); count++)
+@@ -380,6 +397,14 @@
+         get_event_data( &event );
+         call_event_handler( data->display, &event );
+         free_event_data( &event );
++        /* Wine delivers XIM results through posted messages. Do not let
++         * a subsequent result overtake an earlier physical key. */
++        if (data->ktn_forwarded_key)
++        {
++            mask = 0;
++            count++;
++            break;
++        }
+     }
+ 
+     XFlush( gdi_display );
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -1612,6 +1612,18 @@
+     update_lock_state( hwnd, vkey, event->state, event_time );
+ 
+     X11DRV_send_keyboard_input( hwnd, vkey & 0xff, scan & 0xff, dwFlags, event_time );
++    if (xic && event->type == KeyPress)
++    {
++        WCHAR buf[64];
++        UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++
++        static const WCHAR prefix[] = {'Q','t','6'};
++        static const WCHAR window[] = {'Q','W','i','n','d','o','w'};
++        const WCHAR *next;
++        if (NtUserGetClassName( hwnd, FALSE, &name ) >= 11 && !memcmp( buf, prefix, sizeof(prefix) ) &&
++            (next = wcschr( buf + 3, 'Q' )) && !wcsncmp( next, window, ARRAY_SIZE(window) ))
++            x11drv_thread_data()->ktn_forwarded_key = TRUE;
++    }
+     return TRUE;
+ }
+ 
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -415,6 +415,7 @@
+     XEvent  *current_event;        /* event currently being processed */
+     HWND     last_focus;           /* last window that had focus */
+     HWND     keymapnotify_hwnd;    /* window that should receive modifier release events */
++    BOOL     ktn_forwarded_key;   /* Qt has a pending asynchronous QPA key */
+     XIM      xim;                  /* input method */
+     HWND     last_xic_hwnd;        /* last xic window */
+     XFontSet font_set;             /* international text drawing font set */
+--- a/dlls/winex11.drv/xim.c
++++ b/dlls/winex11.drv/xim.c
+@@ -191,7 +191,9 @@
+     else ERR( "Failed to allocate preedit buffer\n" );
+ 
+     activate_ime_hkl( hwnd );
+-    NtUserPostMessage( hwnd, WM_WINE_IME_NOTIFY, IMN_WINE_SET_OPEN_STATUS, TRUE );
++    /* Preedit lifetime is not the input method's open state. A delayed
++     * close echoed to XmbResetIC can clear the next Hangul syllable.
++     * XIMPreeditStateNotify continues to report explicit state changes. */
+     post_ime_update( hwnd, 0, ime_comp_buf, NULL );
+ 
+     return -1;
+@@ -207,7 +209,6 @@
+     ime_comp_buf = NULL;
+ 
+     post_ime_update( hwnd, 0, NULL, NULL );
+-    NtUserPostMessage( hwnd, WM_WINE_IME_NOTIFY, IMN_WINE_SET_OPEN_STATUS, FALSE );
+ 
+     return 0;
+ }
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -374,6 +374,12 @@
+ struct vulkan_driver_funcs;
+ struct opengl_driver_funcs;
+ 
++/* Private win32u -> X11 event hints in this paired build only. They
++ * never enter the server's queue masks, nor change the driver ABI. */
++#define WINE_EVENT_BUFFERED 0x10000000
++#define WINE_EVENT_TURN_END 0x20000000
++#define WINE_EVENT_WAIT 0x4000000
++
+ struct user_driver_funcs
+ {
+     struct gdi_dc_funcs dc_funcs;

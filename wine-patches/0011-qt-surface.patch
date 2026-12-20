@@ -1,0 +1,44 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 12:17:00 +0000
+Subject: [PATCH] winex11: submit GL client dimensions during scoped Qt resizing
+
+Wine 12.0-rc2, KTN local changes, LGPL-2.1-or-later. 2026-12-18.
+Only the selected window can hold ktn_wm_resize. Its image, Qt class,
+owner, bounds and mouse button have been checked by X11DRV_SysCommand.
+Flush a pending GL client size change on the GDI connection only while
+that transient flag is held. Ordinary windows, moves and non-GL surfaces
+are unchanged. Requires KTN_QT_SURFACE_FLUSH=1.
+
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -25,6 +25,7 @@
+ #include "config.h"
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <assert.h>
+ 
+@@ -308,6 +309,22 @@
+     TRACE( "client window %p/%lx, requesting position %d,%d size %d,%d mask %#x\n", hwnd,
+            surface->window, changes.x, changes.y, changes.width, changes.height, mask );
+     XConfigureWindow( gdi_display, surface->window, mask, &changes );
++
++    /* The GL client uses gdi_display, separate from the WM connection.
++     * Submit size changes before the next EGL swap. Do not wait for a
++     * server reply, force a swap or change the viewport requested by Qt. */
++    if ((mask & (CWWidth | CWHeight)) && surface->client.format && surface->client.toplevel == hwnd)
++    {
++        const char *enabled = getenv( "KTN_QT_SURFACE_FLUSH" );
++        struct x11drv_win_data *data;
++
++        if (enabled && !strcmp( enabled, "1" ) && (data = get_win_data( hwnd )))
++        {
++            BOOL direct = data->ktn_wm_resize && data->client_window == surface->window;
++            release_win_data( data );
++            if (direct) XFlush( gdi_display );
++        }
++    }
+ }
+ 
+ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )

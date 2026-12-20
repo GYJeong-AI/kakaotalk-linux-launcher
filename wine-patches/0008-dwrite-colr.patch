@@ -1,0 +1,64 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 08:03:00 +0000
+Subject: [PATCH] dwrite: include the requested COLR layer in the checked range
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-18.
+A zero-size table read discards the first paint of a v0 font. Check
+the declared run before reading its first record and stop immediately
+when the last layer has been consumed.
+
+--- a/dlls/dwrite/opentype.c
++++ b/dlls/dwrite/opentype.c
+@@ -3042,7 +3042,7 @@
+ 
+ HRESULT opentype_get_colr_glyph(const struct dwrite_fonttable *colr, UINT16 glyph, struct dwrite_colorglyph *ret)
+ {
+-    unsigned int num_baseglyph_records, offset_baseglyph_records;
++    unsigned int num_baseglyph_records, offset_baseglyph_records, first, count;
+     const struct colr_baseglyph_record *record;
+     const struct colr_layer_record *layer;
+     const struct colr_header *header;
+@@ -3067,16 +3067,19 @@
+     if (!record)
+         return S_FALSE;
+ 
+-    ret->first_layer = GET_BE_WORD(record->first_layer_index);
+-    ret->num_layers = GET_BE_WORD(record->num_layers);
+-
+-    if ((layer = table_read_ensure(colr, GET_BE_DWORD(header->offset_layer_records),
+-            (ret->first_layer + ret->layer) * sizeof(*layer))))
+-    {
+-        layer += ret->first_layer + ret->layer;
+-        ret->glyph = GET_BE_WORD(layer->glyph);
+-        ret->palette_index = GET_BE_WORD(layer->palette_index);
+-    }
++    /* Check the complete range, including the first record at index zero. */
++    first = GET_BE_WORD(record->first_layer_index);
++    count = GET_BE_WORD(record->num_layers);
++    if (!count || first + count > GET_BE_WORD(header->num_layer_records))
++        return S_FALSE;
++    if (!(layer = table_read_ensure(colr, GET_BE_DWORD(header->offset_layer_records),
++            (first + count) * sizeof(*layer))))
++        return S_FALSE;
++
++    ret->first_layer = first;
++    ret->num_layers = count;
++    ret->glyph = GET_BE_WORD(layer[first].glyph);
++    ret->palette_index = GET_BE_WORD(layer[first].palette_index);
+ 
+     return S_OK;
+ }
+@@ -3093,10 +3096,11 @@
+     if (!(header = table_read_ensure(colr, 0, sizeof(*header))))
+         return;
+ 
+-    glyph->layer++;
++    if (++glyph->layer == glyph->num_layers)
++        return;
+ 
+     if ((layer = table_read_ensure(colr, GET_BE_DWORD(header->offset_layer_records),
+-            (glyph->first_layer + glyph->layer) * sizeof(*layer))))
++            (glyph->first_layer + glyph->layer + 1) * sizeof(*layer))))
+     {
+         layer += glyph->first_layer + glyph->layer;
+         glyph->glyph = GET_BE_WORD(layer->glyph);

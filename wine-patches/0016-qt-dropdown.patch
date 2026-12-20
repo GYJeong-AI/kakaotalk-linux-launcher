@@ -1,0 +1,55 @@
+Modified Wine 12.0-rc2, 2026-12-20. LGPL-2.1-or-later.
+
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -571,6 +571,7 @@
+     XATOM__NET_WM_WINDOW_TYPE_DIALOG,
+     XATOM__NET_WM_WINDOW_TYPE_NORMAL,
+     XATOM__NET_WM_WINDOW_TYPE_UTILITY,
++    XATOM__NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+     XATOM__NET_WORKAREA,
+     XATOM__GTK_WORKAREAS_D0,
+     XATOM__XEMBED,
+@@ -716,6 +717,7 @@
+     UINT        ktn_translucent : 1;
+     UINT        ktn_popup_async : 1;
+     UINT        ktn_popup_direct : 1;
++    UINT        ktn_button_menu : 1;
+     POINT       ktn_minimum, ktn_maximum;
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -156,6 +156,7 @@
+     "_NET_WM_WINDOW_TYPE_DIALOG",
+     "_NET_WM_WINDOW_TYPE_NORMAL",
+     "_NET_WM_WINDOW_TYPE_UTILITY",
++    "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+     "_NET_WORKAREA",
+     "_GTK_WORKAREAS_D0",
+     "_XEMBED",
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1129,7 +1129,9 @@
+      * only normal windows, and doesn't handle correctly TRANSIENT_FOR hint for
+      * dialogs owned by fullscreen windows.
+      */
+-    if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
++    if (data->ktn_button_menu)
++        window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_DROPDOWN_MENU );
++    else if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_DIALOG );
+     else
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_NORMAL );
+@@ -2955,6 +2957,11 @@
+         !ktn_owned_popup( data->hwnd, getenv( "KTN_QT_IMAGE" ), 0, rects )) return;
+     if (xwayland < 0) xwayland = XQueryExtension( gdi_display, "XWAYLAND", &opcode, &event, &error );
+     if (!xwayland || !ktn_alpha_format( 0, NULL )) return;
++    /* These two observed button menus carry a caption, so Wine treats
++     * them as normal/dialog windows during GNOME map animations. */
++    data->ktn_button_menu = (NtUserGetWindowLongW( data->hwnd, GWL_STYLE ) & WS_CAPTION) == WS_CAPTION;
++    if (data->ktn_button_menu && data->whole_window)
++        window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_DROPDOWN_MENU );
+     data->ktn_popup_direct = direct;
+     data->ktn_popup_async = fast;
+ }

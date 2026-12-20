@@ -1,0 +1,343 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 18:31:00 +0000
+Subject: [PATCH] winex11, win32u, server: preserve last IBus updates at Qt focus transitions
+
+Wine 12.0-rc2, KTN local changes, LGPL-2.1-or-later. 2026-12-18.
+Scope to KTN_XIM_ORDER=1, the configured KTN_HANGUL_IMAGE, the current
+X11 editor thread and the observed Qt class with IBus XIM. Do not store
+key values, hold application messages, or replay characters. Bound the
+pending interval and the age of a deferred Qt dispatcher timer. Allow
+same-window IME updates through contiguous private state refreshes.
+An application can still explicitly transfer focus or stop processing
+events. These changes cannot guarantee the outcome of such a transfer.
+
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -41,6 +41,7 @@
+ 
+ #include "x11drv.h"
+ #include "shellapi.h"
++#include "wine/ktn_qt.h"
+ 
+ #include "wine/server.h"
+ #include "wine/debug.h"
+@@ -275,12 +276,30 @@
+ }
+ 
+ 
++static BOOL ktn_xim_busy( struct x11drv_thread_data *data )
++{
++    DWORD now;
++
++    if (!data || !data->ktn_release_window || data->current_event) return FALSE;
++    now = NtGetTickCount();
++    /* Bound both a missing response and a burst of overlapping keys. */
++    if (now - data->ktn_last_release < 48 && now - data->ktn_release_start < 110) return TRUE;
++    data->ktn_release_window = None;
++    return FALSE;
++}
++
+ /***********************************************************************
+  *           filter_event
+  */
+ static Bool filter_event( Display *display, XEvent *event, char *arg )
+ {
+     ULONG_PTR mask = (ULONG_PTR)arg;
++
++    /* XIM updates and net_active_window_notify() both post their
++     * notifications. Leave the root property in Xlib until the latest
++     * response so it cannot pass the updates on the same queue. */
++    if (event->type == PropertyNotify && event->xproperty.atom == x11drv_atom(_NET_ACTIVE_WINDOW) &&
++        ktn_xim_busy( x11drv_thread_data() )) return FALSE;
+ 
+     if ((mask & QS_ALLINPUT) == QS_ALLINPUT) return 1;
+ 
+@@ -354,6 +373,19 @@
+     return ret;
+ }
+ 
++/* IBus XIM returns KeyRelease after the corresponding preedit updates.
++ * A timer may otherwise transfer focus while the last update is still
++ * in flight. Only track the server timestamp and window, never key data. */
++static BOOL ktn_xim_target( Display *display, Window window )
++{
++    const char *mod = getenv( "XMODIFIERS" );
++    HWND hwnd;
++
++    return mod && !strcmp( mod, "@im=ibus" ) && ktn_qt_option( "KTN_XIM_ORDER" ) &&
++           !XFindContext( display, window, winContext, (char **)&hwnd ) &&
++           ktn_qt_target( hwnd, getenv( "KTN_HANGUL_IMAGE" ) ) && hwnd == get_focus();
++}
++
+ static int check_fd_events( int fd, int events )
+ {
+     struct pollfd pfd = {.fd = fd, .events = events};
+@@ -372,6 +404,14 @@
+     int count;
+ 
+     if (!data) return FALSE;
++    if (mask == KTN_EVENT_XIM_BUSY) return ktn_xim_busy( data );
++    if (mask == KTN_EVENT_XIM_RECENT)
++    {
++        if (!data->ktn_recent_release || data->current_event) return FALSE;
++        if (NtGetTickCount() - data->ktn_last_release < 80) return TRUE;
++        data->ktn_recent_release = FALSE;
++        return FALSE;
++    }
+     if (mask == WINE_EVENT_TURN_END)
+     {
+         if (!data->ktn_forwarded_key || data->current_event) return FALSE;
+@@ -393,7 +433,24 @@
+ 
+     for (count = 0; XCheckIfEvent( data->display, &event, filter_event, (XPointer)(UINT_PTR)mask ); count++)
+     {
+-        if (XFilterEvent( &event, None ) || host_window_filter_event( &event )) continue;
++        Window release = event.type == KeyRelease ? event.xkey.window : None;
++        Time time = release ? event.xkey.time : 0;
++
++        if (XFilterEvent( &event, None ))
++        {
++            if (release && !data->current_event && ktn_xim_target( data->display, release ))
++            {
++                data->ktn_last_release = NtGetTickCount();
++                data->ktn_recent_release = TRUE;
++                if (!data->ktn_release_window) data->ktn_release_start = data->ktn_last_release;
++                data->ktn_release_window = release;
++                data->ktn_release_time = time;
++            }
++            continue;
++        }
++        if (release && data->ktn_release_window == release && time == data->ktn_release_time)
++            data->ktn_release_window = None;
++        if (host_window_filter_event( &event )) continue;
+         get_event_data( &event );
+         call_event_handler( data->display, &event );
+         free_event_data( &event );
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -36,6 +36,7 @@
+ #include "dde.h"
+ #include "immdev.h"
+ #include "wine/debug.h"
++#include "wine/ktn_timer.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+@@ -3010,7 +3011,15 @@
+         else SERVER_START_REQ( get_message )
+         {
+             req->internal  = filter->internal;
+-            req->flags     = flags;
++            req->flags     = flags & ~(KTN_PM_XIM_BUSY | KTN_PM_XIM_RECENT);
++            /* Only in Qt's unfiltered removal loop. Recheck after sent
++             * messages or nested IME work instead of masking QS_TIMER. */
++            if (!hwnd && !first && last == ~0u && flags == PM_REMOVE && !filter->mask &&
++                !filter->internal)
++            {
++                if (user_driver->pProcessEvents( KTN_EVENT_XIM_BUSY )) req->flags |= KTN_PM_XIM_BUSY;
++                else if (user_driver->pProcessEvents( KTN_EVENT_XIM_RECENT )) req->flags |= KTN_PM_XIM_RECENT;
++            }
+             req->get_win   = wine_server_user_handle( hwnd );
+             req->get_first = first;
+             req->get_last  = last;
+@@ -3527,6 +3536,20 @@
+     for (i = 0; i < count; i++) wait_handles[i] = normalize_std_handle( handles[i] );
+     wait_handles[count] = get_server_queue_handle();
+ 
++    /* In Qt's idle wait leave existing timers for the next peek. Recheck
++     * every 5 ms at most while a release is outstanding. Never return a
++     * synthetic timeout, and never put a finite wait or a handle on hold.
++     * New timer notifications still wake the caller. */
++    if (!count && timeout == INFINITE && mask == QS_ALLINPUT &&
++        flags == (MWMO_ALERTABLE | MWMO_INPUTAVAILABLE))
++    {
++        while (user_driver->pProcessEvents( KTN_EVENT_XIM_BUSY ))
++        {
++            DWORD ret = wait_objects( 1, wait_handles, 5, mask & ~QS_TIMER, mask, flags );
++            if (ret != WAIT_TIMEOUT) return ret;
++        }
++    }
++
+     return wait_objects( count+1, wait_handles, timeout,
+                          (flags & MWMO_INPUTAVAILABLE) ? mask : 0, mask, flags );
+ }
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -1175,6 +1175,29 @@
+     {
+         if (!match_window( win, msg->win )) continue;
+         if (!check_msg_filter( msg->msg, first, last )) continue;
++        /* Another X11 thread can already have queued a state refresh by
++         * the time the editor posts its last preedit. A refresh reads the
++         * current foreground and can deactivate IMM ahead of that preedit.
++         * Only look past consecutive private refreshes of the same window.
++         * Never cross an application message or reorder two IME updates. */
++        if (!win && !first && last == ~0u && msg->win &&
++            msg->msg == WM_WINE_WINDOW_STATE_CHANGED &&
++            (flags == (PM_REMOVE | KTN_PM_XIM_BUSY) || flags == (PM_REMOVE | KTN_PM_XIM_RECENT)))
++        {
++            struct list *ptr = &msg->entry;
++            unsigned int i;
++            for (i = 0; i < 16 && (ptr = list_next( &queue->msg_list[POST_MESSAGE], ptr )); i++)
++            {
++                struct message *next = LIST_ENTRY( ptr, struct message, entry );
++                if (next->win != msg->win) break;
++                if (next->msg == WM_WINE_IME_NOTIFY && next->wparam == IMN_WINE_SET_COMP_STRING)
++                {
++                    msg = next;
++                    break;
++                }
++                if (next->msg != WM_WINE_WINDOW_STATE_CHANGED) break;
++            }
++        }
+         goto found; /* found one */
+     }
+     return 0;
+@@ -1568,7 +1591,7 @@
+ /* find an expired timer matching the filtering parameters */
+ static struct timer *find_expired_timer( struct msg_queue *queue, user_handle_t win,
+                                          unsigned int get_first, unsigned int get_last,
+-                                         int remove, unsigned int qt_query )
++                                         int remove, unsigned int qt_query, int xim_busy )
+ {
+     struct timer *timer;
+ 
+@@ -1590,6 +1613,18 @@
+             if (qt_query == KTN_QT_COARSE_QUERY &&
+                 (timer->lparam || timer->id < 1 || timer->id > INT_MAX || timer->rate <= 20 ||
+                  timer->when >= 0 || monotonic_time + timer->when < 16 * 10000)) return NULL;
++            /* Preserve timer order among all other classes, system timers,
++             * callbacks, thread timers and high resolution wakeups. Stop
++             * deferring even this timer after 45 ms past its due time. */
++            if (xim_busy && timer->msg == WM_TIMER && timer->win && !timer->lparam &&
++                timer->rate > 20 && timer->id > 0 && timer->id <= INT_MAX &&
++                timer->when < 0 && monotonic_time + timer->when < 45 * 10000)
++            {
++                unsigned int error = get_error();
++                int defer = ktn_qt_dispatcher_class( get_window_class( timer->win ) );
++                set_error( error );
++                if (defer) continue;
++            }
+             if (remove) restart_timer( queue, timer );
+             return timer;
+         }
+@@ -3393,7 +3428,9 @@
+                                      get_win && req->get_first == WM_TIMER && req->get_last == WM_TIMER &&
+                                      ((req->flags & ~PM_REMOVE) == KTN_QT_TIMER_QUERY ||
+                                       (req->flags & ~PM_REMOVE) == KTN_QT_COARSE_QUERY)
+-                                     ? (req->flags & ~PM_REMOVE) : 0 )))
++                                     ? (req->flags & ~PM_REMOVE) : 0,
++                                     !get_win && !req->get_first && req->get_last == ~0u &&
++                                     req->flags == (PM_REMOVE | KTN_PM_XIM_BUSY) )))
+     {
+         reply->type   = MSG_POSTED;
+         reply->win    = timer->win;
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -419,6 +419,11 @@
+     HWND     ktn_press_hwnd;       /* Unconsumed Qt drag origin on this display */
+     POINT    ktn_press_root;
+     DWORD    ktn_press_time;
++    Window   ktn_release_window;
++    Time     ktn_release_time;
++    DWORD    ktn_release_start;
++    DWORD    ktn_last_release;
++    BOOL     ktn_recent_release;
+     XIC      ktn_preedit_xic;
+     XIC      ktn_echo_xic;        /* result already delivered on focus loss */
+     WCHAR    ktn_echo_char;
+--- a/include/wine/ktn_timer.h
++++ b/include/wine/ktn_timer.h
+@@ -17,4 +17,10 @@
+ /* Qt 6.10.3 qeventdispatcher_win.cpp, SendPostedEventsTimerId. */
+ #define KTN_QT_POSTED_ID(id, type) ((id) == ~1u || (id) == ~(type)1)
+ 
++/* Private query for the X11 driver. No OS event is consumed. */
++#define KTN_EVENT_XIM_BUSY 0x08000000
++#define KTN_PM_XIM_BUSY 0x1000
++#define KTN_EVENT_XIM_RECENT 0x02000000
++#define KTN_PM_XIM_RECENT 0x0800
++
+ #endif
+--- a/include/wine/ktn_qt.h
++++ b/include/wine/ktn_qt.h
+@@ -13,14 +13,11 @@
+     return enabled && !strcmp( enabled, "1" );
+ }
+ 
+-/* Restrict the change to the opt-in Qt build, the exact image in the
+- * signed installation, and a mouse gesture on its own top-level window.
+- * Unsupported or newer Qt versions follow the normal Wine path. */
+-static inline BOOL ktn_qt_resize_enabled( HWND hwnd )
++/* Match the signed target path, owner thread and the observed Qt build. */
++static inline BOOL ktn_qt_target( HWND hwnd, const char *target )
+ {
+     static const char *const classes[] = { "Qt6103QWindow", "Qt6103QWindowIcon",
+                                              "Qt6103QWindowOwnDC", "Qt6103QWindowOwnDCIcon" };
+-    const char *target = getenv( "KTN_QT_IMAGE" );
+     const UNICODE_STRING *image;
+     WCHAR path[1024], buf[64];
+     UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
+@@ -28,9 +25,7 @@
+     int len, pos;
+     unsigned int i;
+ 
+-    if (!target || !*target || !ktn_qt_option( "KTN_QT_RESIZE" ) ||
+-        NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId() ||
+-        NtUserGetWindowRelative( hwnd, GW_OWNER ) || !(NtUserGetKeyState( VK_LBUTTON ) & 0x8000))
++    if (!target || !*target || !hwnd || NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId())
+         return FALSE;
+ 
+     image = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
+@@ -46,6 +41,15 @@
+         if (pos == len) return TRUE;
+     }
+     return FALSE;
++}
++
++/* Restrict the change to the opt-in Qt build, the exact image in the
++ * signed installation, and a mouse gesture on its own top-level window.
++ * Unsupported or newer Qt versions follow the normal Wine path. */
++static inline BOOL ktn_qt_resize_enabled( HWND hwnd )
++{
++    return ktn_qt_option( "KTN_QT_RESIZE" ) && ktn_qt_target( hwnd, getenv( "KTN_QT_IMAGE" ) ) &&
++           !NtUserGetWindowRelative( hwnd, GW_OWNER ) && (NtUserGetKeyState( VK_LBUTTON ) & 0x8000);
+ }
+ 
+ /* Qt 6.10.3 queues its wakeups on a thread-local, message-only window.
+--- a/server/class.c
++++ b/server/class.c
+@@ -151,6 +151,23 @@
+     return !class->shared->local && class->shared->info.atom == find_atom( table, name );
+ }
+ 
++/* Only the Qt dispatcher, not timers belonging to the editor, a child
++ * control, or a callback on the same thread. */
++int ktn_qt_dispatcher_class( struct window_class *class )
++{
++    static const char prefix[] = "QEventDispatcherWin32_Internal_Widget";
++    const class_shm_t *info;
++    unsigned int i, len;
++
++    if (!class) return 0;
++    info = class->shared;
++    len = info->name_len / sizeof(WCHAR);
++    if (len < sizeof(prefix) || len >= 80 || info->name_offset) return 0;
++    for (i = 0; i < sizeof(prefix) - 1; i++) if (info->name[i] != prefix[i]) return 0;
++    for (; i < len; i++) if (info->name[i] < '0' || info->name[i] > '9') return 0;
++    return 1;
++}
++
+ int get_class_style( struct window_class *class )
+ {
+     return class->shared->info.style;
+--- a/server/user.h
++++ b/server/user.h
+@@ -193,6 +193,7 @@
+ extern void release_class( struct window_class *class );
+ extern int is_desktop_class( struct window_class *class );
+ extern int is_message_class( struct window_class *class );
++extern int ktn_qt_dispatcher_class( struct window_class *class );
+ extern int get_class_style( struct window_class *class );
+ extern atom_t get_class_atom( struct window_class *class );
+ extern unsigned int get_class_fnid( struct window_class *class, data_size_t *extra_size, data_size_t *private_size );

@@ -1,0 +1,73 @@
+From: KTN local build
+Date: Fri, 18 Dec 2026 01:57:00 +0000
+Subject: [PATCH] winex11: keep the original button position for Qt drags
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-18.
+EWMH specifies the root coordinates of the initiating press. Qt 6.10.3
+posts the request asynchronously, so GetMessagePos may already describe
+a later motion. Use a one-shot thread-local point for at most 250 ms
+and only on a matching window during an opt-in, verified Qt drag.
+Release or a new left press invalidates the previous point.
+
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -416,6 +416,9 @@
+     HWND     last_focus;           /* last window that had focus */
+     HWND     keymapnotify_hwnd;    /* window that should receive modifier release events */
+     BOOL     ktn_forwarded_key;   /* Qt has a pending asynchronous QPA key */
++    HWND     ktn_press_hwnd;       /* Unconsumed Qt drag origin on this display */
++    POINT    ktn_press_root;
++    DWORD    ktn_press_time;
+     XIM      xim;                  /* input method */
+     HWND     last_xic_hwnd;        /* last xic window */
+     XFontSet font_set;             /* international text drawing font set */
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -1577,6 +1577,19 @@
+     else if (NtUserGetKeyState( VK_MBUTTON ) & 0x8000) button = 2;
+     else if (NtUserGetKeyState( VK_RBUTTON ) & 0x8000) button = 3;
+ 
++    /* Qt posts the system command. Its MSG.pt can already include the
++     * first motion. EWMH requires the original root-space press point. */
++    if (qt && button == 1 && ktn_qt_option( "KTN_QT_WM_RESIZE" ))
++    {
++        struct x11drv_thread_data *thread = x11drv_thread_data();
++
++        if (thread->ktn_press_hwnd == hwnd && NtGetTickCount() - thread->ktn_press_time <= 250)
++        {
++            pos = thread->ktn_press_root;
++        }
++        thread->ktn_press_hwnd = NULL;
++    }
++
+     TRACE( "hwnd %p/%lx, pos %s, dir %d, button %d\n", hwnd, win, wine_dbgstr_point(&pos), dir, button );
+ 
+     xev.xclient.type = ClientMessage;
+@@ -1653,6 +1666,19 @@
+     if (button >= NB_BUTTONS) return FALSE;
+     flags = button_down_flags[button];
+ 
++    if (!button && ktn_qt_option( "KTN_QT_WM_RESIZE" ))
++    {
++        struct x11drv_thread_data *thread = x11drv_thread_data();
++
++        thread->ktn_press_hwnd = NULL;
++        if (hwnd && !event->send_event && event->same_screen && event->root == root_window)
++        {
++            thread->ktn_press_hwnd = hwnd;
++            thread->ktn_press_root = root;
++            thread->ktn_press_time = NtGetTickCount();
++        }
++    }
++
+     TRACE( "hwnd %p/%lx button %u pos %s\n", hwnd, event->window, button, wine_dbgstr_point( &pt ) );
+ 
+     if ((data = get_win_data( hwnd )))
+@@ -1677,6 +1703,7 @@
+     POINT pt = { event->x, event->y }, root = { event->x_root, event->y_root };
+ 
+     if (button >= NB_BUTTONS || !(flags = button_up_flags[button])) return FALSE;
++    if (!button) x11drv_thread_data()->ktn_press_hwnd = NULL;
+ 
+     TRACE( "hwnd %p/%lx button %u pos %s\n", hwnd, event->window, button, wine_dbgstr_point( &pt ) );
+ 

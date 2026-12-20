@@ -1,0 +1,310 @@
+Modified Wine 12.0-rc2, 2026-12-20. LGPL-2.1-or-later.
+
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1955,6 +1955,12 @@
+ static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
+ {
+     if (layered) return FALSE;
++    /* A temporary CPU backing store starts white. If the render thread
++     * submits a frame before the GUI thread updates the pixel format,
++     * move_window_bits_surface() can restore stale bits over the GL child.
++     * Use Wine's existing direct path from the start, before this transition.
++     * A real layered / UpdateLayeredWindow surface still takes precedence. */
++    if (data->ktn_popup_direct && !data->embedded && !data->is_offscreen) return TRUE;
+     if (data->embedded) return TRUE; /* draw directly to the window */
+     if (data->whole_window == root_window) return TRUE; /* draw directly to the window */
+     if (data->client_window) return TRUE; /* draw directly to the window */
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -453,15 +453,17 @@
+     RECT rect;
+ 
+     int alternate = 0;
++    BOOL async = FALSE;
+     struct x11drv_win_data *data;
+ 
+     if (format && !visual_from_pixel_format( format, &visual )) return NULL;
+     if (format && (data = get_win_data( hwnd )))
+     {
+         BOOL alpha = data->ktn_translucent;
++        async = data->ktn_popup_async;
+         release_win_data( data );
+-        if (alpha && !needs_offscreen_rendering( hwnd, raw ))
+-            alternate = ktn_alpha_format( format, &visual );
++        if ((async || alpha) && needs_offscreen_rendering( hwnd, raw )) async = FALSE;
++        else if (alpha) alternate = ktn_alpha_format( format, &visual );
+     }
+ 
+     if (visual.visualid == default_visual.visualid) colormap = default_colormap;
+@@ -471,6 +473,7 @@
+     if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
+     surface->colormap = colormap;
+     surface->ktn_alpha_format = alternate;
++    surface->ktn_popup_async = async && !surface->client.layered;
+     rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
+ 
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -500,7 +500,7 @@
+ 
+ /* Private Qt EGL path. Keep Wine's WGL indices, child visuals and
+  * GLX contexts unchanged. Wine EGL uses EGL_KHR_no_config_context. */
+-int ktn_alpha_format( int format, XVisualInfo *visual )
++static int find_alpha_format( int format, XVisualInfo *visual )
+ {
+     static const EGLint match[] = { EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE,
+         EGL_DEPTH_SIZE, EGL_STENCIL_SIZE, EGL_SAMPLES, EGL_SAMPLE_BUFFERS,
+@@ -532,6 +532,42 @@
+     return 0;
+ }
+ 
++/* The X11 EGL driver publishes one immutable configuration array for
++ * the process. Cache positive matches only, never an initialization miss.
++ * No X11/EGL calls or win_data_mutex acquisition under this lock. */
++int ktn_alpha_format( int format, XVisualInfo *visual )
++{
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static struct { int source, target; XVisualInfo visual; } cache[8];
++    XVisualInfo candidate;
++    unsigned int i;
++    int result;
++
++    pthread_mutex_lock( &lock );
++    for (i = 0; i < ARRAY_SIZE(cache); i++)
++    {
++        if (!cache[i].target || cache[i].source != format) continue;
++        result = cache[i].target;
++        if (visual) *visual = cache[i].visual;
++        pthread_mutex_unlock( &lock );
++        return result;
++    }
++    pthread_mutex_unlock( &lock );
++    if (!(result = find_alpha_format( format, &candidate ))) return 0;
++    pthread_mutex_lock( &lock );
++    for (i = 0; i < ARRAY_SIZE(cache); i++)
++    {
++        if (cache[i].target && cache[i].source != format) continue;
++        cache[i].source = format;
++        cache[i].target = result;
++        cache[i].visual = candidate;
++        break;
++    }
++    pthread_mutex_unlock( &lock );
++    if (visual) *visual = candidate;
++    return result;
++}
++
+ static BOOL x11drv_egl_describe_pixel_format( int format, struct wgl_pixel_format *pf )
+ {
+     XVisualInfo visual;
+@@ -1506,7 +1542,19 @@
+ {
+     TRACE( "%s\n", debugstr_opengl_drawable( base ) );
+ 
+-    if (flags & GL_FLUSH_INTERVAL) funcs->p_eglSwapInterval( egl->display, abs( base->interval ) );
++    if (flags & GL_FLUSH_INTERVAL)
++    {
++        const struct x11drv_client_surface *surface = impl_from_client_surface( base->client );
++        int interval = abs( base->interval );
++
++        /* A transient can have a pending Xwayland frame callback while
++         * Qt is waiting for a second or third swap to finish its content.
++         * Never change the owning window, GLX or another WGL interval. */
++        if (surface->ktn_popup_async && base->interval == 1 &&
++            !InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) interval = 0;
++        if (!funcs->p_eglSwapInterval( egl->display, interval ) && interval != abs( base->interval ))
++            funcs->p_eglSwapInterval( egl->display, abs( base->interval ) );
++    }
+     if (!(flags & GL_FLUSH_PRESENT)) return;
+ 
+     if (InterlockedCompareExchange( &base->client->offscreen, 0, 0 ))
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -2879,11 +2879,86 @@
+ }
+ 
+ 
+-/***********************************************************************
+- *		X11DRV_create_win_data
+- *
+- * Create an X11 data window structure for an existing window.
+- */
++/* Restrict the two captioned menus to their measured sizes. At fractional
++ * scales either edge may have rounded to an adjacent physical pixel. */
++static BOOL ktn_popup_size( const RECT *r, int width, int height )
++{
++    unsigned int scale;
++
++    for (scale = 100; scale <= 200; scale += 25)
++        if (abs( r->right - r->left - (int)((width * scale + 50) / 100) ) <= 1 &&
++            abs( r->bottom - r->top - (int)((height * scale + 50) / 100) ) <= 1) return TRUE;
++    return FALSE;
++}
++
++static BOOL ktn_owned_popup( HWND hwnd, const char *target, DWORD required, const struct window_rects *rects )
++{
++    static const char *const classes[] = { "Qt6103QWindowToolTipSaveBitsOwnDC",
++        "Qt6103QWindowPopupDropShadowSaveBitsOwnDC", "Qt6103QWindowToolSaveBitsOwnDC",
++        "Qt6103QWindowPopupSaveBitsOwnDC", "Qt6103QWindowOwnDCIcon" };
++    const UNICODE_STRING *image;
++    WCHAR path[1024], buf[64];
++    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++    ULONG bytes;
++    DWORD style, ex, process;
++    HWND owner;
++    int len, pos;
++    unsigned int i;
++
++    if (!target || !*target || !hwnd || NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId())
++        return FALSE;
++
++    style = NtUserGetWindowLongW( hwnd, GWL_STYLE ) & ~WS_VISIBLE;
++    ex = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE );
++    if ((ex & required) != required || (style & (WS_POPUP | WS_CHILD)) != WS_POPUP ||
++        NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow() ||
++        NtUserGetDpiForWindow( hwnd ) != NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI )) return FALSE;
++
++    image = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
++    if (RtlUTF8ToUnicodeN( path, sizeof(path), &bytes, target, strlen(target) ) ||
++        !bytes || bytes != image->Length || memcmp( image->Buffer, path, bytes )) return FALSE;
++
++    len = NtUserGetClassName( hwnd, FALSE, &name );
++    if (len <= 0 || len >= ARRAY_SIZE(buf)) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(classes); i++)
++    {
++        if (len != strlen( classes[i] )) continue;
++        for (pos = 0; pos < len && buf[pos] == classes[i][pos]; pos++);
++        if (pos != len) continue;
++        /* A Qt tooltip in this build has no WS_EX_TOOLWINDOW. Keep
++         * Qt's ordinary transient classes separate from the custom menus. */
++        if (i == 0 && !(style & WS_CAPTION) && (ex & WS_EX_NOACTIVATE)) return TRUE;
++        if (i < 3) return !(style & WS_CAPTION) && (ex & WS_EX_TOOLWINDOW);
++        if (required || style != (WS_POPUP | WS_CAPTION | WS_CLIPSIBLINGS | WS_CLIPCHILDREN))
++            return FALSE;
++        owner = NtUserGetWindowRelative( hwnd, GW_OWNER );
++        if (i == 3) return !owner && ex == (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_WINDOWEDGE) &&
++                            ktn_popup_size( &rects->window, 142, 130 );
++        /* The create menu shares the main window's class. Never match
++         * the class alone, a foreign owner or a resizable top level. */
++        return ex == WS_EX_WINDOWEDGE && owner && NtUserGetWindowThread( owner, &process ) &&
++               process == GetCurrentProcessId() && ktn_popup_size( &rects->window, 280, 254 );
++    }
++    return FALSE;
++}
++
++/* Called under win_data_mutex. Qt and the application can both set
++ * owner, geometry and extended styles between creation and first show. */
++static void ktn_prepare_popup( struct x11drv_win_data *data, const struct window_rects *rects )
++{
++    static int xwayland = -1;
++    int opcode, event, error;
++    BOOL direct = ktn_qt_option( "KTN_QT_POPUP_DIRECT" );
++    BOOL fast = ktn_qt_option( "KTN_QT_POPUP_FAST" );
++
++    if ((!direct && !fast) || default_visual.depth != 24 || !usexcomposite || !argb_visual.visual ||
++        !ktn_owned_popup( data->hwnd, getenv( "KTN_QT_IMAGE" ), 0, rects )) return;
++    if (xwayland < 0) xwayland = XQueryExtension( gdi_display, "XWAYLAND", &opcode, &event, &error );
++    if (!xwayland || !ktn_alpha_format( 0, NULL )) return;
++    data->ktn_popup_direct = direct;
++    data->ktn_popup_async = fast;
++}
++
+ static struct x11drv_win_data *X11DRV_create_win_data( HWND hwnd, const struct window_rects *rects )
+ {
+     Display *display;
+@@ -2905,6 +2980,7 @@
+ 
+     if (parent == NtUserGetDesktopWindow())
+     {
++        ktn_prepare_popup( data, rects );
+         create_whole_window( data );
+         TRACE( "win %p/%lx window %s whole %s client %s\n",
+                hwnd, data->whole_window, wine_dbgstr_rect( &data->rects.window ),
+@@ -3238,6 +3314,10 @@
+     TRACE( "hwnd %p, swp_flags %#x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects( rects ) );
+ 
+     if (!data && !(data = X11DRV_create_win_data( hwnd, rects ))) return FALSE; /* use default surface */
++    if ((swp_flags & SWP_SHOWWINDOW) && data->whole_window && !data->client_window &&
++        !data->embedded && !data->ktn_popup_direct && data->pending_state.wm_state == WithdrawnState &&
++        data->desired_state.wm_state == WithdrawnState)
++        ktn_prepare_popup( data, rects );
+     data->shaped = shaped;
+ 
+     ret = !!data->whole_window; /* use default surface if we don't have a window */
+@@ -3497,41 +3577,6 @@
+ }
+ 
+ 
+-static BOOL ktn_owned_popup( HWND hwnd, const char *target )
+-{
+-    static const char *const classes[] = { "Qt6103QWindowToolTipSaveBitsOwnDC",
+-        "Qt6103QWindowPopupDropShadowSaveBitsOwnDC", "Qt6103QWindowToolSaveBitsOwnDC" };
+-    const UNICODE_STRING *image;
+-    WCHAR path[1024], buf[64];
+-    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
+-    ULONG bytes;
+-    int len, pos;
+-    unsigned int i;
+-
+-    if (!target || !*target || !hwnd || NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId())
+-        return FALSE;
+-
+-    if ((NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & (WS_EX_LAYERED | WS_EX_TOOLWINDOW)) !=
+-        (WS_EX_LAYERED | WS_EX_TOOLWINDOW) ||
+-        (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & (WS_POPUP | WS_CHILD | WS_CAPTION)) != WS_POPUP ||
+-        NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow() ||
+-        NtUserGetDpiForWindow( hwnd ) != NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI )) return FALSE;
+-
+-    image = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
+-    if (RtlUTF8ToUnicodeN( path, sizeof(path), &bytes, target, strlen(target) ) ||
+-        !bytes || bytes != image->Length || memcmp( image->Buffer, path, bytes )) return FALSE;
+-
+-    len = NtUserGetClassName( hwnd, FALSE, &name );
+-    if (len <= 0 || len >= ARRAY_SIZE(buf)) return FALSE;
+-    for (i = 0; i < ARRAY_SIZE(classes); i++)
+-    {
+-        if (len != strlen( classes[i] )) continue;
+-        for (pos = 0; pos < len && buf[pos] == classes[i][pos]; pos++);
+-        if (pos == len) return TRUE;
+-    }
+-    return FALSE;
+-}
+-
+ /***********************************************************************
+  *		SetLayeredWindowAttributes  (X11DRV.@)
+  *
+@@ -3545,10 +3590,11 @@
+     {
+         /* Only the GUI thread may prepare the outer visual, before first map.
+          * Repeated opacity changes must not recreate an already visible window. */
+-        if (!data->layered && flags == LWA_ALPHA && ktn_qt_option( "KTN_QT_POPUP_ALPHA" ) &&
++        if (!data->ktn_translucent && flags == LWA_ALPHA && ktn_qt_option( "KTN_QT_POPUP_ALPHA" ) &&
+             data->pending_state.wm_state == WithdrawnState && !data->client_window &&
+             default_visual.depth == 24 && argb_visual.visual && usexcomposite &&
+-            ktn_owned_popup( hwnd, getenv( "KTN_QT_IMAGE" ) ) && ktn_alpha_format( 0, NULL ))
++            ktn_owned_popup( hwnd, getenv( "KTN_QT_IMAGE" ), WS_EX_LAYERED, &data->rects ) &&
++            ktn_alpha_format( 0, NULL ))
+             data->ktn_translucent = TRUE;
+         if (flags & LWA_COLORKEY) data->ktn_translucent = FALSE;
+         if (data->ktn_translucent) set_window_visual( data, &argb_visual, TRUE );
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -372,6 +372,7 @@
+ {
+     struct client_surface client;
+     int ktn_alpha_format;
++    BOOL ktn_popup_async;
+     XWindowChanges changes;
+     Colormap colormap;
+     Window window;
+@@ -713,6 +714,8 @@
+     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
+     UINT        ktn_wm_resize : 1;
+     UINT        ktn_translucent : 1;
++    UINT        ktn_popup_async : 1;
++    UINT        ktn_popup_direct : 1;
+     POINT       ktn_minimum, ktn_maximum;
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;

@@ -1,0 +1,82 @@
+From: KTN local build
+Date: Thu, 17 Dec 2026 15:25:00 +0000
+Subject: [PATCH] win32u: relax presentation only during a Qt 6 resize
+
+Changes to Wine 12.0-rc2. LGPL-2.1-or-later. 2026-12-17.
+Opt in using KTN_QT_RESIZE=1. Timing effect measured in offline Qt.
+No change to application settings, regular presentation, or input events.
+
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -82,6 +82,7 @@
+ #define WIN_NEEDS_SHOW_OWNEDPOPUP 0x0020 /* WM_SHOWWINDOW:SC_SHOW must be sent in the next ShowOwnedPopup call */
+ #define WIN_CHILDREN_MOVED        0x0040 /* children may have moved, ignore stored positions */
+ #define WIN_HAS_IME_WIN           0x0080 /* the window has been registered with imm32 */
++#define WIN_KTN_QT_RESIZE         0x0100 /* interactive Qt 6 resize, GL only */
+ 
+ #define WND_OTHER_PROCESS ((WND *)1)  /* returned by get_win_ptr on unknown window handles */
+ #define WND_DESKTOP       ((WND *)2)  /* returned by get_win_ptr on the desktop window */
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -674,6 +674,24 @@
+     return hit == HTBOTTOM || hit == HTBOTTOMLEFT || hit == HTBOTTOMRIGHT;
+ }
+ 
++/* Qt's frameless windows fall back to this internal resize loop.
++ * Only relax presentation while the user changes the size. Keep the
++ * interval last requested by the application, even if it changes mid-grab. */
++static BOOL ktn_qt_resize_enabled( HWND hwnd )
++{
++    static const WCHAR window[] = {'Q','W','i','n','d','o','w'};
++    const char *enabled = getenv( "KTN_QT_RESIZE" );
++    WCHAR buf[64] = {0};
++    UNICODE_STRING name = { .Buffer = buf, .MaximumLength = sizeof(buf) };
++    int pos = 3, len;
++
++    if (!enabled || strcmp( enabled, "1" )) return FALSE;
++    len = NtUserGetClassName( hwnd, FALSE, &name );
++    if (len < 11 || buf[0] != 'Q' || buf[1] != 't' || buf[2] != '6') return FALSE;
++    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') pos++;
++    return len - pos >= ARRAY_SIZE(window) && !memcmp( buf + pos, window, sizeof(window) );
++}
++
+ /***********************************************************************
+  *           sys_command_size_move
+  *
+@@ -682,7 +700,7 @@
+ static void sys_command_size_move( HWND hwnd, WPARAM wparam )
+ {
+     DWORD msg_pos = NtUserGetMessagePos();
+-    BOOL thickframe, drag_full_windows = TRUE, moved = FALSE;
++    BOOL thickframe, drag_full_windows = TRUE, moved = FALSE, restore_interval = FALSE;
+     RECT sizing_rect, mouse_rect, orig_rect;
+     UINT hittest = wparam & 0x0f;
+     UINT syscommand = wparam & 0xfff0;
+@@ -783,6 +801,8 @@
+     /* repaint the window before moving it around */
+     NtUserRedrawWindow( hwnd, NULL, 0, RDW_UPDATENOW | RDW_ALLCHILDREN );
+ 
++    if (syscommand == SC_SIZE && !parent && drag_full_windows && ktn_qt_resize_enabled( hwnd ))
++        restore_interval = !(win_set_flags( hwnd, WIN_KTN_QT_RESIZE, 0 ) & WIN_KTN_QT_RESIZE);
+     send_message( hwnd, WM_ENTERSIZEMOVE, 0, 0 );
+     set_capture_window( hwnd, GUI_INMOVESIZE, NULL );
+ 
+@@ -906,6 +926,7 @@
+     if (call_hooks( WH_CBT, HCBT_MOVESIZE, (WPARAM)hwnd, (LPARAM)&sizing_rect, sizeof(sizing_rect) ))
+         moved = FALSE;
+ 
++    if (restore_interval) win_set_flags( hwnd, 0, WIN_KTN_QT_RESIZE );
+     send_message( hwnd, WM_EXITSIZEMOVE, 0, 0 );
+     send_message( hwnd, WM_SETVISIBLE, !is_iconic(hwnd), 0 );
+ 
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -3190,7 +3190,7 @@
+     WND *win;
+ 
+     if (!hwnd || !(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return 0;
+-    interval = win->swap_interval;
++    interval = (win->flags & WIN_KTN_QT_RESIZE) ? 0 : win->swap_interval;
+     release_win_ptr( win );
+ 
+     return interval;
