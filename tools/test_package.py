@@ -30,7 +30,7 @@ class Packaging(unittest.TestCase):
         paths = audit.source_files()
         for name in paths:
             self.assertTrue(audit.checked_source(name))
-        self.assertTrue({"src/wine.rs", "assets/KTNColor.ttf", "tools/test_package.py",
+        self.assertTrue({"src/wine.rs", "assets/MilkPuddingCompat.ttf", "assets/PuddingSymbols.ttf", "tools/test_package.py",
                          "tests/cli.rs", "tools/source-files.txt"} <= paths)
         self.assertFalse(any(p.endswith((".exe", ".dll", ".deb", ".log")) for p in paths))
 

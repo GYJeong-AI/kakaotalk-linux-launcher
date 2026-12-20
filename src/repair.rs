@@ -108,8 +108,8 @@ fn plan(p: &Profile) -> Result<Vec<Asset>> {
     }
     if p.config.options.emoji {
         for (name, raw) in [
-            ("KTNColor.ttf", profile::EMOJI),
-            ("KTNSymbols.ttf", profile::SYMBOLS),
+            ("MilkPudding.ttf", profile::EMOJI),
+            ("PuddingSymbols.ttf", profile::SYMBOLS),
         ] {
             Asset::plan(root, fonts, name, &store::sha(raw), &mut items, || {
                 Ok(raw.to_vec())

@@ -42,9 +42,25 @@ python3 -IB tools/audit_package.py dist/kakaotalk-linux-launcher_1.0.0-1_amd64.d
 python3 -IB tests/test_web.py "${CARGO_TARGET_DIR:-target}/release/kakaotalk-linux-launcher"
 ```
 
-## 글꼴 재현
+## 글꼴 검사
 
-저장소에 포함된 KTN Color와 KTN Symbols는 아래 입력으로 다시 만들 수 있다. 다른 버전의 입력은 거절한다.
+기본 빌드에는 저장소의 `MilkPuddingCompat.ttf`와 `PuddingSymbols.ttf`가 포함된다. 원본 그림 파일은 배포하지 않는다. [사용 조건](../licenses/NOTICE.md#milk-pudding)을 확인한다.
+
+우유 푸딩 디자인이 적용되는 55개 표기는 다음과 같다.
+
+🙂 😢 🩵 👩‍🔧 🐱 🌸 😀 ❤️ 🧡 💛 💚 💙 💜 🖤 🤎 🤍 🩷 🩶 👩🏻‍🔧 👩🏼‍🔧 👩🏽‍🔧 👩🏾‍🔧 👩🏿‍🔧 🇰🇷 1️⃣ 👨‍👩‍👧‍👦 👩 👩🏻 👩🏼 👩🏽 👩🏾 👩🏿 🔧 👨 👧 👦 🫫 🫹 🫹🏻 🫹🏼 🫹🏽 🫹🏾 🫹🏿 🫺 🫺🏻 🫺🏼 🫺🏽 🫺🏾 🫺🏿 🫌 🫝 🛙 🪋 🪌 🪍
+
+아래 유니코드 18.0 시험 파일과 Python 가상 환경을 준비한 뒤 다음을 실행한다.
+
+```bash
+"$INPUTS/venv/bin/python" -IB tools/audit_font.py "$INPUTS/emoji-test.txt"
+```
+
+두 글꼴의 SHA-256과 패밀리 이름, 55개 원화의 색상 레이어 연결, HarfBuzz의 단일 글리프 조합을 검사한다. 완전 수식 3,963개, 최소 수식 1,029개, 미수식 243개는 같은 디자인의 다른 표기를 포함한다. 실제 앱의 글꼴 선택과 편집 동작은 별도 검증 대상이다.
+
+## 선택 사항인 대체 글꼴 빌드
+
+공개 소재만으로 KTN Color와 KTN Symbols를 만드는 도구도 제공한다. 결과물은 `build/fonts`에만 생성된다. 기본 패키지에는 포함되지 않는다. 아래 입력과 고정된 결과 해시를 사용한다.
 
 - [Twemoji Mozilla v0.7.0](https://github.com/mozilla/twemoji-colr/releases/tag/v0.7.0)의 Twemoji.Mozilla.ttf
 - [Unicode 18.0 공식 emoji-test.txt](https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt)

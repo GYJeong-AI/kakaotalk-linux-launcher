@@ -58,20 +58,37 @@ and a rebuild script. The local source bundle also supplies the Rust source
 and link instructions for rebuilding with replacement modules. The full
 unmodified upstream runtime is obtained separately from WineHQ.
 
-## KTN Symbols
+## Pudding Symbols and optional KTN Symbols
 
 Copyright 2013 Google LLC. This separate text font uses 336 outlines from
 [Noto Emoji 3.002](https://github.com/google/fonts/tree/main/ofl/notoemoji).
 The default weight was subset, rescaled, renamed and given a VS15 map.
-KTN Symbols is distributed under the SIL Open Font License 1.1.
-See NotoEmoji-OFL.txt and tools/build_symbols.py.
+Each font is distributed under the SIL Open Font License 1.1.
+See NotoEmoji-OFL.txt. The optional version uses tools/build_symbols.py.
 
-## KTN Color
+## Milk Pudding
 
-The color font uses modified Twemoji artwork under CC BY 4.0. The source
+Copyright (c) 2026 Milk Pudding artwork creators. All rights reserved in
+the 55 original drawings listed in docs/BUILD.md, subject to the grant below.
+The launcher MIT license does not cover those drawings.
+
+Permission is granted to install, use and display the original drawings
+as part of the bundled MilkPuddingCompat.ttf font in this launcher, and to
+copy and redistribute the unmodified font with the launcher, including
+source distributions and rebuilt packages, with this notice. Original
+drawing sources are not distributed. This grant does not limit any rights
+in third-party material under its own licenses.
+
+The default compatibility font uses those 55 designs and 3,908 fallback
+sequences. Gradients are approximated in COLR v0. The Twemoji notices below
+apply to the fallback artwork.
+
+## Optional KTN Color and shared credits
+
+Both color fonts use modified Twemoji artwork under CC BY 4.0. The source
 of the independently drawn supplemental shapes in tools/supplement.py
 is under MIT. Their rendered glyphs are also offered under CC BY 4.0.
-These cover 19 fully qualified Unicode 18 sequences.
+These cover 19 fully qualified Unicode 18 sequences in the optional build.
 
 Standalone VS16 digits, # and * use recolored foreground layers from the
 Twemoji keycaps. U+20E3 receives a separate rounded stroke for split runs.
@@ -86,9 +103,9 @@ Twemoji keycaps. U+20E3 receives a separate rounded stroke for split runs.
   (2022–present) and other contributors, also under CC BY 4.0.
 - Changes in December 2026 include a new family name, composite monochrome
   outlines, additional GSUB rules, supplementary shapes, palette changes, merging
-  320 additional Twemoji SVGs as COLR layers, and a dedicated text heart face.
+  317 additional Twemoji SVGs (320 in the optional build) as COLR layers, and a dedicated text heart face.
   No upstream endorsement is implied. Rights in the CC BY content remain
-  available under that license. Rebuild using tools/build_compat.py.
+  available under that license. The optional build uses tools/build_compat.py.
 - The Unicode standard test corpus is a separate development input. The
   distribution does not include the upstream data file. NanumGothic and
   system fallback fonts are obtained via Ubuntu dependencies, not embedded.

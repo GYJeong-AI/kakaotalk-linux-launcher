@@ -12,8 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/window.exe"));
-pub const EMOJI: &[u8] = include_bytes!("../assets/KTNColor.ttf");
-pub(crate) const SYMBOLS: &[u8] = include_bytes!("../assets/KTNSymbols.ttf");
+pub const EMOJI: &[u8] = include_bytes!("../assets/MilkPuddingCompat.ttf");
+pub(crate) const SYMBOLS: &[u8] = include_bytes!("../assets/PuddingSymbols.ttf");
 pub(crate) const FONTCONFIG: &str = include_str!("../assets/fonts.conf");
 const FALLBACK: &[&str] = &[
     "NotoSans-Regular",
@@ -190,8 +190,8 @@ impl Manifest {
             .map(|(n, h)| (n.to_string(), h.to_string()))
             .collect();
         if options.emoji {
-            fonts.push(("KTNColor.ttf".to_owned(), store::sha(EMOJI)));
-            fonts.push(("KTNSymbols.ttf".to_owned(), store::sha(SYMBOLS)));
+            fonts.push(("MilkPudding.ttf".to_owned(), store::sha(EMOJI)));
+            fonts.push(("PuddingSymbols.ttf".to_owned(), store::sha(SYMBOLS)));
         }
         let runtime = options.runtime;
         let focus = options.hangul_focus;
@@ -462,8 +462,8 @@ impl Profile {
             store::check(&path, digest)?;
         }
         if self.config.options.emoji {
-            store::atomic(&fonts.join("KTNColor.ttf"), EMOJI)?;
-            store::atomic(&fonts.join("KTNSymbols.ttf"), SYMBOLS)?;
+            store::atomic(&fonts.join("MilkPudding.ttf"), EMOJI)?;
+            store::atomic(&fonts.join("PuddingSymbols.ttf"), SYMBOLS)?;
         }
         store::atomic(&c.join("KTNWindow.exe"), HELPER)?;
         let mut text = String::from("Windows Registry Editor Version 5.00\r\n");
@@ -492,8 +492,16 @@ impl Profile {
             ),
         ];
         if self.config.options.emoji {
-            settings.push((fonts, "KTN Symbols (TrueType)", "\"KTNSymbols.ttf\"".into()));
-            settings.push((fonts, "KTN Color (TrueType)", "\"KTNColor.ttf\"".into()));
+            settings.push((
+                fonts,
+                "Pudding Symbols (TrueType)",
+                "\"PuddingSymbols.ttf\"".into(),
+            ));
+            settings.push((
+                fonts,
+                "Milk Pudding (TrueType)",
+                "\"MilkPudding.ttf\"".into(),
+            ));
         }
         for s in [
             r"HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements",
@@ -505,8 +513,8 @@ impl Profile {
             if self.config.options.emoji {
                 // Qt's Korean common-script list needs a text fallback before
                 // Segoe UI Emoji for the plain and VS15 variants of U+2764.
-                settings.push((s, "Arial Unicode MS", "\"KTN Symbols\"".into()));
-                settings.push((s, "Segoe UI Emoji", "\"KTN Color\"".into()));
+                settings.push((s, "Arial Unicode MS", "\"Pudding Symbols\"".into()));
+                settings.push((s, "Segoe UI Emoji", "\"Milk Pudding\"".into()));
             }
         }
         if !self.config.options.controller_polling {
@@ -666,6 +674,23 @@ mod tests {
     }
 
     #[test]
+    fn default_profile_pins_both_emoji_faces() {
+        let m = Manifest::new("fonts", Options::default());
+        for (file, digest) in [
+            (
+                "MilkPudding.ttf",
+                "c841911e8e9b322d5ef6d9ebc8753f1db46ae7117ca6decf901e81d44eabf9b3",
+            ),
+            (
+                "PuddingSymbols.ttf",
+                "cc2c2f5037b9c7eb208196161ffa52f0de1022a42b79f602cd3c63d456acb3de",
+            ),
+        ] {
+            assert!(m.fonts.contains(&(file.to_owned(), digest.to_owned())));
+        }
+    }
+
+    #[test]
     fn driver_and_font_policy_remain_local() {
         let (_tmp, s) = store::fixture();
         let p = Profile::begin(&s, "fonts", Options::default(), s.data.clone()).unwrap();
@@ -676,7 +701,17 @@ mod tests {
                 .any(|a| a.1 == "Graphics" && a.2 == "\"x11\"")
         );
         assert_eq!(
-            settings.iter().filter(|a| a.1 == "Segoe UI Emoji").count(),
+            settings
+                .iter()
+                .filter(|a| a.1 == "Segoe UI Emoji" && a.2 == r#""Milk Pudding""#)
+                .count(),
+            2
+        );
+        assert_eq!(
+            settings
+                .iter()
+                .filter(|a| a.1 == "Arial Unicode MS" && a.2 == r#""Pudding Symbols""#)
+                .count(),
             2
         );
         assert_eq!(
@@ -698,7 +733,7 @@ mod tests {
         assert!(
             !q.settings()
                 .iter()
-                .any(|a| a.1 == "Enable SDL" || a.2.contains("KTN Color"))
+                .any(|a| a.1 == "Enable SDL" || a.2.contains("Milk Pudding"))
         );
         assert_eq!(fs::read_dir(q.root.join("fonts")).unwrap().count(), 0);
     }

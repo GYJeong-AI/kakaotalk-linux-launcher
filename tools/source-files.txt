@@ -4,8 +4,8 @@ Cargo.toml
 LICENSE
 README.md
 SECURITY.md
-assets/KTNColor.ttf
-assets/KTNSymbols.ttf
+assets/MilkPuddingCompat.ttf
+assets/PuddingSymbols.ttf
 assets/fonts.conf
 build.rs
 docs/BUILD.md

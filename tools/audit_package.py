@@ -19,7 +19,7 @@ SOURCE_SUFFIXES = frozenset({".rs", ".c", ".sh", ".py", ".js", ".md", ".txt", ".
                               ".desktop", ".qml"})
 # Explicit paths. A new file in tests/, licenses/ or tools/ never opts itself in.
 INVENTORY = "tools/source-files.txt"
-INVENTORY_SHA256 = "ebe57699523cc1ab07b834a86ab00e27bc61d6cae9ee8e822f9f07442c9ca70b"
+INVENTORY_SHA256 = "e0d878c675ff9a50c59950cb0993fc23c681967847f516f9ef5e53699b212571"
 FORBIDDEN = re.compile(rb"/home/[a-zA-Z0-9._-]+/|[.]kakaotalk-next-lab|BEGIN [A-Z ]*PRIVATE KEY")
 
 def require(ok, detail):

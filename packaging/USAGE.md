@@ -4,6 +4,7 @@
 
 앱 메뉴에서 리눅스 카카오톡 런처를 열고 자동 설치를 선택합니다. 미리 받은 공식 설치 파일을 직접 지정할 수도 있습니다. 처음에는 WineHQ에서 전용 Wine을, DigiCert에서 인증서 폐기 목록을 받을 수 있어야 합니다. 설치기 지문, 발행자, 서명, 타임스탬프, 앱 파일 검증이 실패하면 중단합니다. 지원하는 버전은 26.11.0.552입니다. 시각과 네트워크, 버전을 확인하세요.
 
+- 새 프로필에는 우유 푸딩 컬러 이모지와 Pudding Symbols가 자동 적용됩니다. 수동 설치 시 `--no-emoji`를 지정하면 두 글꼴을 설치하지 않습니다. 기존 프로필을 삭제할 필요가 없습니다.
 - 기본값은 KTN13, X11, OpenGL입니다. `kakaotalk-linux-launcher status`와 `kakaotalk-linux-launcher verify`로 상태를 확인합니다.
 - 웹 링크를 처음 열 때 브라우저를 선택합니다. `kakaotalk-linux-launcher browser`로 다시 선택합니다.
 - 그래픽 문제 시 정상 종료 후 `kakaotalk-linux-launcher run --safe-graphics`로 한 번 시험합니다.
