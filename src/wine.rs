@@ -228,6 +228,44 @@ fn settle_launch(
     }
     Ok(current)
 }
+// A Qt process may outlive its last top-level window during shutdown.
+// Poll process metadata first. Repeated Wine helpers can keep a server alive.
+// The caller holds both launcher locks throughout this bounded handoff.
+fn await_handoff(
+    driver: Driver,
+    mut sample: impl FnMut() -> Result<Running>,
+    mut inspect: impl FnMut() -> Result<Window>,
+    mut wait_tick: impl FnMut() -> bool,
+) -> Result<Running> {
+    let mut quiet = 0;
+    let mut ticks = 0;
+    while wait_tick() {
+        let state = sample()?;
+        ticks += 1;
+        ensure!(
+            state.instances <= 1,
+            "여러 UI 프로세스가 확인되어 재실행을 보류했습니다"
+        );
+        if !state.server && !state.ui && state.instances == 0 {
+            quiet += 1;
+            if quiet == 3 {
+                return Ok(state);
+            }
+            continue;
+        }
+        quiet = 0;
+        if state.pending(driver).is_none() && matches!(ticks, 2 | 6 | 14 | 30 | 60 | 120 | 200) {
+            let w = inspect()?;
+            if w.responsive() && (w.visible() || w.minimized() || w.0 & 8 != 0) {
+                return Ok(state);
+            }
+        }
+    }
+    bail!(
+        "카카오톡 종료 또는 창 복구가 지연되고 있습니다. 트레이에서 상태를 확인하세요. 강제 종료와 중복 실행은 하지 않았습니다"
+    )
+}
+
 fn birth(pid: &Path) -> Option<u64> {
     // comm can contain spaces and parentheses. starttime is proc(5) field 22.
     fs::read_to_string(pid.join("stat"))
@@ -946,23 +984,64 @@ impl Profile {
             !response || (!first.ui && !first.server && first.instances == 0),
             "비교 모드는 전용 앱과 서버가 종료된 뒤에만 사용할 수 있습니다"
         );
-        let waiting = first.server_only();
-        let existing = settle_launch(
-            first,
-            || {
-                thread::sleep(Duration::from_millis(250));
-                self.state(app)
-            },
-            || begin.elapsed() < Duration::from_secs(7),
-        )?;
+        let normal = link.is_none() && !response;
+        let driver = self.config.options.driver;
+        // The first focus attempt doubles as the probe on the healthy path.
+        let initial = if normal && first.pending(driver).is_none() {
+            Some(self.window(app, true)?)
+        } else {
+            None
+        };
+        let mut waiting = first.server_only();
+        let mut existing = if normal
+            && (waiting
+                || (first.ui
+                    && first.instances == 1
+                    && initial.is_none_or(|w| w.0 == 0 || (!w.responsive() && !w.multiple()))))
+        {
+            waiting = true;
+            report!("기존 카카오톡 종료 또는 창 복구를 최대 60초 기다립니다.");
+            let since = Instant::now();
+            await_handoff(
+                self.config.options.driver,
+                || self.state(app),
+                || self.window(app, false),
+                || {
+                    thread::sleep(Duration::from_millis(250));
+                    since.elapsed() < Duration::from_secs(60)
+                },
+            )?
+        } else {
+            settle_launch(
+                first,
+                || {
+                    thread::sleep(Duration::from_millis(250));
+                    self.state(app)
+                },
+                || begin.elapsed() < Duration::from_secs(7),
+            )?
+        };
         if waiting {
-            // The update may have changed the installed image, shortcut or
-            // registration while we waited. Do not launch with stale evidence.
+            // Revalidate after an updater or delayed shutdown. Never treat a
+            // disappearing UI alone as proof that a new client can start.
             self.verify_files()?;
             let fresh = self.app()?;
             ensure!(
                 fresh.ui == app.ui && fresh.work == app.work && fresh.win_path == app.win_path,
                 "대기 중 실행 대상이 변경됐습니다. verify로 다시 확인하세요"
+            );
+            let was_idle = !existing.ui;
+            existing = self.state(app)?;
+            ensure!(
+                was_idle != existing.ui,
+                "대기 중 실행 상태가 변경됐습니다. 잠시 후 다시 시도하세요"
+            );
+            if was_idle {
+                profile_idle(self)?;
+            }
+            ensure!(
+                !existing.server_only(),
+                "전용 서버 상태가 변경되어 재실행을 보류했습니다"
             );
         }
         if existing.ui {
@@ -972,7 +1051,10 @@ impl Profile {
             if link.is_none() {
                 // Never re-execute a hidden client. A second startup can silently
                 // do nothing. Recheck the window after asynchronous activation.
-                let mut w = self.window(app, true)?;
+                let mut w = match initial {
+                    Some(w) if !waiting => w,
+                    _ => self.window(app, true)?,
+                };
                 if w.ready() && (w.foreground() || w.multiple()) {
                     return self.observe(app, w, begin);
                 }
@@ -1011,11 +1093,19 @@ impl Profile {
         if !existing.ui && self.config.options.runtime.tuned() {
             self.session_settings()?;
         }
+        if waiting && !existing.ui {
+            let latest = self.state(app)?;
+            ensure!(
+                !latest.ui && latest.instances == 0,
+                "대기 중 기존 앱이 복귀하여 추가 실행을 중단했습니다"
+            );
+        }
         let mut child = self.start(app, link, response)?;
+        let launched = Instant::now();
         let mut last = Window(0);
         let mut exit = None;
         let mut attempts = 0;
-        while begin.elapsed() < Duration::from_secs(75) {
+        while launched.elapsed() < Duration::from_secs(75) {
             thread::sleep(Duration::from_millis(if attempts < 4 { 450 } else { 950 }));
             attempts += 1;
             if exit.is_none() {
@@ -1442,6 +1532,98 @@ mod tests {
         assert!(sample.is_none());
         let r = read().unwrap();
         assert!(r.server && !r.ui && r.instances == 0);
+    }
+    fn running_ui() -> Running {
+        Running {
+            server: true,
+            ui: true,
+            instances: 1,
+            graphics: Some(Driver::X11),
+            qt_platform: true,
+        }
+    }
+
+    #[test]
+    fn handoff_waits_for_ui_server_and_three_consecutive_idle_samples() {
+        let mut tick = 0;
+        let mut probes = 0;
+        let end = await_handoff(
+            Driver::X11,
+            || {
+                tick += 1;
+                Ok(match tick {
+                    1..=187 => running_ui(),
+                    188 | 189 | 192 => Running {
+                        server: true,
+                        ..Running::default()
+                    },
+                    _ => Running::default(),
+                })
+            },
+            || {
+                probes += 1;
+                Ok(Window(0))
+            },
+            || true,
+        )
+        .unwrap();
+        assert!(!end.ui && !end.server);
+        assert_eq!((tick, probes), (195, 6));
+    }
+
+    #[test]
+    fn handoff_reuses_a_returning_window_instead_of_starting_another_client() {
+        for value in [3, 10, 19] {
+            let mut tick = 0;
+            let mut windows = [Window(0), Window(1), Window(value)].into_iter();
+            let end = await_handoff(
+                Driver::X11,
+                || {
+                    tick += 1;
+                    Ok(running_ui())
+                },
+                || Ok(windows.next().unwrap()),
+                || true,
+            )
+            .unwrap();
+            assert!(end.ui && end.server && tick == 14);
+        }
+    }
+
+    #[test]
+    fn handoff_fails_closed_on_timeout_probe_error_or_multiple_instances() {
+        for mode in 0..5 {
+            let mut ticks = 0;
+            let outcome = await_handoff(
+                Driver::X11,
+                || match mode {
+                    0 => Ok(running_ui()),
+                    1 => Ok(Running {
+                        server: true,
+                        ..Running::default()
+                    }),
+                    2 => Ok(Running {
+                        instances: 2,
+                        ..running_ui()
+                    }),
+                    3 => bail!("sample"),
+                    _ => Ok(running_ui()),
+                },
+                || {
+                    if mode == 4 {
+                        bail!("window")
+                    } else {
+                        Ok(Window(0))
+                    }
+                },
+                || {
+                    ticks += 1;
+                    ticks <= 240
+                },
+            );
+            assert!(outcome.is_err());
+            assert_eq!(ticks, [241, 241, 1, 1, 2][mode]);
+        }
     }
     #[test]
     fn a_lingering_server_never_starts_a_second_client() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux desktop bootstrap for the v1.0.0 GitHub release. Run as the desktop user.
+# Linux desktop bootstrap for the v1.0.1 GitHub release. Run as the desktop user.
 set -euo pipefail
 export PATH=/usr/bin:/bin
 fail() { echo "$*" >&2; exit 1; }
@@ -12,9 +12,9 @@ case "$ID/$VERSION_ID/${VERSION_CODENAME:-}" in
     *) fail "Ubuntu 24.04 또는 26.04에서 실행하세요." ;;
 esac
 pkg=kakaotalk-linux-launcher
-version=1.0.0-1
+version=1.0.1-1
 file="${pkg}_${version}_amd64.deb"
-url=https://github.com/GYJeong-AI/kakaotalk-linux-launcher/releases/download/v1.0.0
+url=https://github.com/GYJeong-AI/kakaotalk-linux-launcher/releases/download/v1.0.1
 installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$pkg" 2>/dev/null || true)
 if [[ $installed == installed\ * ]] && dpkg --compare-versions "${installed#installed }" gt "$version"; then
     fail "이미 최신 버전이 설치되어 있습니다. 앱 메뉴에서 실행하세요."
@@ -31,7 +31,7 @@ fetch() {
     fi
     [[ -s $1 && $(stat -c %s "$1") -le $2 ]] || fail "다운로드 크기 오류"
 }
-echo "리눅스 카카오톡 런처 1.0.0 · 패키지를 확인합니다."
+echo "리눅스 카카오톡 런처 1.0.1 · 패키지를 확인합니다."
 fetch SHA256SUMS 4096
 expected=$(awk -v n="$file" 'NF==2 && $2==n {print $1}' SHA256SUMS)
 [[ $expected =~ ^[a-f0-9]{64}$ ]] || fail "검증할 체크섬이 없습니다."

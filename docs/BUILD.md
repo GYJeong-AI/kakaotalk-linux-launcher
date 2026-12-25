@@ -38,7 +38,7 @@ python3 -IB tools/test_package.py
 cargo build --release --locked --offline --features tuned
 bash tools/package.sh "$INPUTS/wine_12.0~rc2~resolute.orig.tar.gz"
 (cd dist && sha256sum -c ./*.deb.sha256)
-python3 -IB tools/audit_package.py dist/kakaotalk-linux-launcher_1.0.0-1_amd64.deb "${CARGO_TARGET_DIR:-target}/release/kakaotalk-linux-launcher"
+python3 -IB tools/audit_package.py dist/kakaotalk-linux-launcher_1.0.1-1_amd64.deb "${CARGO_TARGET_DIR:-target}/release/kakaotalk-linux-launcher"
 python3 -IB tests/test_web.py "${CARGO_TARGET_DIR:-target}/release/kakaotalk-linux-launcher"
 ```
 
